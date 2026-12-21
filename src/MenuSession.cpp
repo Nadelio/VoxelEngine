@@ -23,7 +23,7 @@
 #include "WorldFile.hpp"
 
 namespace {
-	enum BLOCKS { GRASS = 0, DIRT, STONE, ANDESITE, SAND, SNOW, ICE, OAK_LEAVES, OAK_LOGS };
+	enum BLOCKS { GRASS = 0, DIRT, STONE, ANDESITE, SAND, SNOW, ICE = 12, OAK_SAPLING = 6, OAK_LEAVES = 7, OAK_LOGS = 8, GLASS = 13 };
 
 	PFNGLGENFRAMEBUFFERSPROC mglGenFramebuffers = nullptr;
 	PFNGLBINDFRAMEBUFFERPROC mglBindFramebuffer = nullptr;
@@ -609,8 +609,9 @@ bool MenuSession::Frame(int winW, int winH, AppContext& ctx, WorldSession& world
 					ctx.structureOrigin    = sh.origin;
 					ctx.hotbar->SetSlot(0, GRASS);    ctx.hotbar->SetSlot(1, DIRT);
 					ctx.hotbar->SetSlot(2, STONE);    ctx.hotbar->SetSlot(3, ANDESITE);
-					ctx.hotbar->SetSlot(4, SAND);     ctx.hotbar->SetSlot(5, 13); //? LAVA
-					ctx.hotbar->SetSlot(6, 12); //? WATER
+					ctx.hotbar->SetSlot(4, SAND);
+					ctx.hotbar->SetSlot(5, ctx.fluidRegistry ? ctx.fluidRegistry->GetIDByName("LAVA") : 0);
+					ctx.hotbar->SetSlot(6, ctx.fluidRegistry ? ctx.fluidRegistry->GetIDByName("WATER") : 0);
 					ctx.hotbar->SetSlot(7, OAK_LEAVES); ctx.hotbar->SetSlot(8, OAK_LOGS);
 					WorldFile::Header dummy;
 					worldSession.Enter(ctx, dummy, loadPath);
@@ -641,13 +642,14 @@ bool MenuSession::Frame(int winW, int winH, AppContext& ctx, WorldSession& world
 							fluidParams.superflatLayers = h.superflatLayers;
 						else if (h.worldType == WorldFile::WorldType::SingleBiome)
 							fluidParams.forceBiome = h.singleBiome;
-						TerrainGen::GenerateFluids(*ctx.fluidGrid, *ctx.grid, *ctx.fluidRegistry,
+						TerrainGen::GenerateFluids(*ctx.fluidGrid, *ctx.grid, *ctx.blockRegistry, *ctx.fluidRegistry,
 						                          ctx.biomeRegistry, fluidParams);
 					}
 					ctx.hotbar->SetSlot(0, GRASS);    ctx.hotbar->SetSlot(1, DIRT);
 					ctx.hotbar->SetSlot(2, STONE);    ctx.hotbar->SetSlot(3, ANDESITE);
-					ctx.hotbar->SetSlot(4, SAND);     ctx.hotbar->SetSlot(5, 13); //? LAVA
-					ctx.hotbar->SetSlot(6, 12); //? WATER
+					ctx.hotbar->SetSlot(4, SAND);
+					ctx.hotbar->SetSlot(5, ctx.fluidRegistry ? ctx.fluidRegistry->GetIDByName("LAVA") : 0);
+					ctx.hotbar->SetSlot(6, ctx.fluidRegistry ? ctx.fluidRegistry->GetIDByName("WATER") : 0);
 					ctx.hotbar->SetSlot(7, OAK_LEAVES); ctx.hotbar->SetSlot(8, OAK_LOGS);
 					worldSession.Enter(ctx, h, loadPath);
 					ctx.gameState = GameState::PLAYING;
@@ -692,8 +694,9 @@ bool MenuSession::Frame(int winW, int winH, AppContext& ctx, WorldSession& world
 
 				ctx.hotbar->SetSlot(0, GRASS);      ctx.hotbar->SetSlot(1, DIRT);
 				ctx.hotbar->SetSlot(2, STONE);      ctx.hotbar->SetSlot(3, ANDESITE);
-				ctx.hotbar->SetSlot(4, SAND);     ctx.hotbar->SetSlot(5, 13); //? LAVA
-				ctx.hotbar->SetSlot(6, 12); //? WATER
+				ctx.hotbar->SetSlot(4, SAND);
+				ctx.hotbar->SetSlot(5, ctx.fluidRegistry ? ctx.fluidRegistry->GetIDByName("LAVA") : 0);
+				ctx.hotbar->SetSlot(6, ctx.fluidRegistry ? ctx.fluidRegistry->GetIDByName("WATER") : 0);
 				ctx.hotbar->SetSlot(7, OAK_LEAVES); ctx.hotbar->SetSlot(8, OAK_LOGS);
 
 				for(int dx = -2; dx <= 2; ++dx) {
@@ -744,14 +747,15 @@ bool MenuSession::Frame(int winW, int winH, AppContext& ctx, WorldSession& world
 
 				if (ctx.fluidRegistry && ctx.fluidGrid) {
 					ctx.fluidGrid->Clear();
-					TerrainGen::GenerateFluids(*ctx.fluidGrid, *ctx.grid, *ctx.fluidRegistry,
+					TerrainGen::GenerateFluids(*ctx.fluidGrid, *ctx.grid, *ctx.blockRegistry, *ctx.fluidRegistry,
 					                          ctx.biomeRegistry, genParams);
 				}
 
 				ctx.hotbar->SetSlot(0, GRASS);    ctx.hotbar->SetSlot(1, DIRT);
 				ctx.hotbar->SetSlot(2, STONE);    ctx.hotbar->SetSlot(3, ANDESITE);
-				ctx.hotbar->SetSlot(4, SAND);     ctx.hotbar->SetSlot(5, 13); //? LAVA
-				ctx.hotbar->SetSlot(6, 12); //? WATER
+				ctx.hotbar->SetSlot(4, SAND);
+				ctx.hotbar->SetSlot(5, ctx.fluidRegistry ? ctx.fluidRegistry->GetIDByName("LAVA") : 0);
+				ctx.hotbar->SetSlot(6, ctx.fluidRegistry ? ctx.fluidRegistry->GetIDByName("WATER") : 0);
 				ctx.hotbar->SetSlot(7, OAK_LEAVES); ctx.hotbar->SetSlot(8, OAK_LOGS);
 
 				fs::create_directories(ctx.worldsDir);

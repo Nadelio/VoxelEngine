@@ -1,0 +1,362 @@
+#include "BlockModelLoader.hpp"
+
+#include <algorithm>
+#include <array>
+#include <cmath>
+#include <cstdint>
+#include <cstring>
+#include <functional>
+#include <limits>
+#include <string>
+#include <vector>
+
+#include <glm/gtc/matrix_transform.hpp>
+#include <glm/gtc/quaternion.hpp>
+
+#define TINYGLTF_NO_STB_IMAGE_WRITE
+#define TINYGLTF_IMPLEMENTATION
+#include <tiny_gltf.h>
+
+namespace {
+bool ReadFloatAccessor(const tinygltf::Model& model, int accessorIndex, int expectedType,
+                       std::vector<float>& values) {
+    if (accessorIndex < 0 || accessorIndex >= static_cast<int>(model.accessors.size())) return false;
+    const tinygltf::Accessor& accessor = model.accessors[static_cast<size_t>(accessorIndex)];
+    if (accessor.type != expectedType || accessor.bufferView < 0 ||
+        accessor.bufferView >= static_cast<int>(model.bufferViews.size()) ||
+        accessor.sparse.isSparse) return false;
+
+    const tinygltf::BufferView& view = model.bufferViews[static_cast<size_t>(accessor.bufferView)];
+    if (view.buffer < 0 || view.buffer >= static_cast<int>(model.buffers.size())) return false;
+    const tinygltf::Buffer& buffer = model.buffers[static_cast<size_t>(view.buffer)];
+    const int componentBytes = tinygltf::GetComponentSizeInBytes(accessor.componentType);
+    const int componentCount = tinygltf::GetNumComponentsInType(accessor.type);
+    const int stride = accessor.ByteStride(view);
+    if (componentBytes <= 0 || componentCount <= 0 || stride < componentBytes * componentCount ||
+        accessor.count > (std::numeric_limits<size_t>::max)() /
+            static_cast<size_t>(componentCount)) return false;
+
+    const size_t start = static_cast<size_t>(view.byteOffset) + accessor.byteOffset;
+    const size_t byteCount = static_cast<size_t>(componentBytes * componentCount);
+    if (view.byteOffset > buffer.data.size() ||
+        view.byteLength > buffer.data.size() - static_cast<size_t>(view.byteOffset) ||
+        accessor.byteOffset > view.byteLength || byteCount > view.byteLength - accessor.byteOffset ||
+        (accessor.count > 1 &&
+         accessor.count - 1 > (view.byteLength - accessor.byteOffset - byteCount) /
+                              static_cast<size_t>(stride))) return false;
+
+    values.resize(accessor.count * static_cast<size_t>(componentCount));
+    for (size_t element = 0; element < accessor.count; ++element) {
+        const unsigned char* source = buffer.data.data() + start + element * static_cast<size_t>(stride);
+        for (int component = 0; component < componentCount; ++component) {
+            const unsigned char* data = source + static_cast<size_t>(component * componentBytes);
+            float value = 0.0f;
+            switch (accessor.componentType) {
+                case TINYGLTF_COMPONENT_TYPE_FLOAT:
+                    std::memcpy(&value, data, sizeof(value));
+                    break;
+                case TINYGLTF_COMPONENT_TYPE_UNSIGNED_BYTE: {
+                    const auto raw = *data;
+                    value = accessor.normalized ? raw / 255.0f : static_cast<float>(raw);
+                    break;
+                }
+                case TINYGLTF_COMPONENT_TYPE_UNSIGNED_SHORT: {
+                    uint16_t raw;
+                    std::memcpy(&raw, data, sizeof(raw));
+                    value = accessor.normalized ? raw / 65535.0f : static_cast<float>(raw);
+                    break;
+                }
+                case TINYGLTF_COMPONENT_TYPE_BYTE: {
+                    int8_t raw;
+                    std::memcpy(&raw, data, sizeof(raw));
+                    value = accessor.normalized ? std::max(raw / 127.0f, -1.0f) : static_cast<float>(raw);
+                    break;
+                }
+                case TINYGLTF_COMPONENT_TYPE_SHORT: {
+                    int16_t raw;
+                    std::memcpy(&raw, data, sizeof(raw));
+                    value = accessor.normalized ? std::max(raw / 32767.0f, -1.0f) : static_cast<float>(raw);
+                    break;
+                }
+                default:
+                    return false;
+            }
+            if (!std::isfinite(value)) return false;
+            values[element * static_cast<size_t>(componentCount) + static_cast<size_t>(component)] = value;
+        }
+    }
+    return true;
+}
+
+bool ReadIndices(const tinygltf::Model& model, int accessorIndex, size_t vertexCount,
+                 std::vector<uint32_t>& indices) {
+    if (accessorIndex < 0 || accessorIndex >= static_cast<int>(model.accessors.size())) return false;
+    const tinygltf::Accessor& accessor = model.accessors[static_cast<size_t>(accessorIndex)];
+    if (accessor.type != TINYGLTF_TYPE_SCALAR || accessor.bufferView < 0 ||
+        accessor.bufferView >= static_cast<int>(model.bufferViews.size()) || accessor.sparse.isSparse)
+        return false;
+    const tinygltf::BufferView& view = model.bufferViews[static_cast<size_t>(accessor.bufferView)];
+    if (view.buffer < 0 || view.buffer >= static_cast<int>(model.buffers.size())) return false;
+    const tinygltf::Buffer& buffer = model.buffers[static_cast<size_t>(view.buffer)];
+    const int componentBytes = tinygltf::GetComponentSizeInBytes(accessor.componentType);
+    const int stride = accessor.ByteStride(view);
+    if (stride < componentBytes || componentBytes <= 0) return false;
+    const size_t start = static_cast<size_t>(view.byteOffset) + accessor.byteOffset;
+    if (view.byteOffset > buffer.data.size() ||
+        view.byteLength > buffer.data.size() - static_cast<size_t>(view.byteOffset) ||
+        accessor.byteOffset > view.byteLength ||
+        static_cast<size_t>(componentBytes) > view.byteLength - accessor.byteOffset ||
+        (accessor.count > 1 &&
+         accessor.count - 1 > (view.byteLength - accessor.byteOffset -
+                               static_cast<size_t>(componentBytes)) / static_cast<size_t>(stride)))
+        return false;
+
+    indices.resize(accessor.count);
+    for (size_t i = 0; i < accessor.count; ++i) {
+        const unsigned char* data = buffer.data.data() + start + i * static_cast<size_t>(stride);
+        switch (accessor.componentType) {
+            case TINYGLTF_COMPONENT_TYPE_UNSIGNED_BYTE:
+                indices[i] = *data;
+                break;
+            case TINYGLTF_COMPONENT_TYPE_UNSIGNED_SHORT: {
+                uint16_t value;
+                std::memcpy(&value, data, sizeof(value));
+                indices[i] = value;
+                break;
+            }
+            case TINYGLTF_COMPONENT_TYPE_UNSIGNED_INT:
+                std::memcpy(&indices[i], data, sizeof(uint32_t));
+                break;
+            default:
+                return false;
+        }
+        if (indices[i] >= vertexCount) return false;
+    }
+    return true;
+}
+
+glm::mat4 NodeTransform(const tinygltf::Node& node) {
+    if (node.matrix.size() == 16) {
+        glm::mat4 matrix(1.0f);
+        for (int column = 0; column < 4; ++column)
+            for (int row = 0; row < 4; ++row)
+                matrix[column][row] = static_cast<float>(node.matrix[static_cast<size_t>(column * 4 + row)]);
+        return matrix;
+    }
+
+    glm::vec3 translation(0.0f);
+    if (node.translation.size() == 3)
+        translation = glm::vec3(static_cast<float>(node.translation[0]),
+                                static_cast<float>(node.translation[1]),
+                                static_cast<float>(node.translation[2]));
+    glm::quat rotation(1.0f, 0.0f, 0.0f, 0.0f);
+    if (node.rotation.size() == 4)
+        rotation = glm::normalize(glm::quat(static_cast<float>(node.rotation[3]),
+                                            static_cast<float>(node.rotation[0]),
+                                            static_cast<float>(node.rotation[1]),
+                                            static_cast<float>(node.rotation[2])));
+    glm::vec3 scale(1.0f);
+    if (node.scale.size() == 3)
+        scale = glm::vec3(static_cast<float>(node.scale[0]),
+                          static_cast<float>(node.scale[1]),
+                          static_cast<float>(node.scale[2]));
+    return glm::translate(glm::mat4(1.0f), translation) * glm::mat4_cast(rotation) *
+           glm::scale(glm::mat4(1.0f), scale);
+}
+
+bool AppendMesh(const tinygltf::Model& model, int meshIndex, const glm::mat4& transform,
+                std::vector<BlockModelVertex>& vertices, std::string& error) {
+    if (meshIndex < 0 || meshIndex >= static_cast<int>(model.meshes.size())) {
+        error = "glTF node references an invalid mesh.";
+        return false;
+    }
+    const tinygltf::Mesh& mesh = model.meshes[static_cast<size_t>(meshIndex)];
+    for (const tinygltf::Primitive& primitive : mesh.primitives) {
+        const auto positionAttribute = primitive.attributes.find("POSITION");
+        if (positionAttribute == primitive.attributes.end()) {
+            error = "glTF block model primitive has no POSITION attribute.";
+            return false;
+        }
+        std::vector<float> positions;
+        if (!ReadFloatAccessor(model, positionAttribute->second, TINYGLTF_TYPE_VEC3, positions)) {
+            error = "Invalid glTF block model POSITION accessor.";
+            return false;
+        }
+        const size_t vertexCount = positions.size() / 3;
+        if (vertexCount < 3) {
+            error = "glTF block model primitive has fewer than three vertices.";
+            return false;
+        }
+
+        std::vector<float> normals;
+        const auto normalAttribute = primitive.attributes.find("NORMAL");
+        if (normalAttribute != primitive.attributes.end() &&
+            !ReadFloatAccessor(model, normalAttribute->second, TINYGLTF_TYPE_VEC3, normals)) {
+            error = "Invalid glTF block model NORMAL accessor.";
+            return false;
+        }
+        if (!normals.empty() && normals.size() != positions.size()) {
+            error = "glTF block model NORMAL count does not match POSITION count.";
+            return false;
+        }
+
+        std::vector<float> uvs(vertexCount * 2, 0.0f);
+        const auto uvAttribute = primitive.attributes.find("TEXCOORD_0");
+        if (uvAttribute != primitive.attributes.end() &&
+            !ReadFloatAccessor(model, uvAttribute->second, TINYGLTF_TYPE_VEC2, uvs)) {
+            error = "Invalid glTF block model TEXCOORD_0 accessor.";
+            return false;
+        }
+        if (uvs.size() != vertexCount * 2) {
+            error = "glTF block model TEXCOORD_0 count does not match POSITION count.";
+            return false;
+        }
+
+        std::vector<uint32_t> indices;
+        if (primitive.indices >= 0) {
+            if (!ReadIndices(model, primitive.indices, vertexCount, indices)) {
+                error = "Invalid glTF block model index accessor.";
+                return false;
+            }
+        } else {
+            indices.resize(vertexCount);
+            for (size_t i = 0; i < vertexCount; ++i) indices[i] = static_cast<uint32_t>(i);
+        }
+
+        std::vector<std::array<uint32_t, 3>> triangles;
+        const int mode = primitive.mode < 0 ? TINYGLTF_MODE_TRIANGLES : primitive.mode;
+        if (mode == TINYGLTF_MODE_TRIANGLES) {
+            if (indices.size() % 3 != 0) {
+                error = "glTF block model triangle list has an incomplete triangle.";
+                return false;
+            }
+            for (size_t i = 0; i < indices.size(); i += 3)
+                triangles.push_back({indices[i], indices[i + 1], indices[i + 2]});
+        } else if (mode == TINYGLTF_MODE_TRIANGLE_STRIP) {
+            for (size_t i = 2; i < indices.size(); ++i) {
+                if (i % 2 == 0) triangles.push_back({indices[i - 2], indices[i - 1], indices[i]});
+                else triangles.push_back({indices[i - 1], indices[i - 2], indices[i]});
+            }
+        } else if (mode == TINYGLTF_MODE_TRIANGLE_FAN) {
+            for (size_t i = 2; i < indices.size(); ++i)
+                triangles.push_back({indices[0], indices[i - 1], indices[i]});
+        } else {
+            error = "glTF block models support triangle, triangle-strip, and triangle-fan primitives.";
+            return false;
+        }
+
+        const glm::mat3 transform3(transform);
+        const float determinant = glm::determinant(transform3);
+        const glm::mat3 normalTransform = std::abs(determinant) > 1e-12f
+            ? glm::transpose(glm::inverse(transform3)) : glm::mat3(1.0f);
+        for (const auto& triangle : triangles) {
+            glm::vec3 positionsWorld[3];
+            for (int corner = 0; corner < 3; ++corner) {
+                const size_t index = triangle[static_cast<size_t>(corner)];
+                const size_t offset = index * 3;
+                positionsWorld[corner] = glm::vec3(transform *
+                    glm::vec4(positions[offset], positions[offset + 1], positions[offset + 2], 1.0f));
+            }
+            const glm::vec3 faceNormalRaw = glm::cross(
+                positionsWorld[1] - positionsWorld[0], positionsWorld[2] - positionsWorld[0]);
+            const glm::vec3 faceNormal = glm::dot(faceNormalRaw, faceNormalRaw) > 1e-12f
+                ? glm::normalize(faceNormalRaw) : glm::vec3(0.0f, 1.0f, 0.0f);
+            for (int corner = 0; corner < 3; ++corner) {
+                const size_t index = triangle[static_cast<size_t>(corner)];
+                glm::vec3 normal = faceNormal;
+                if (!normals.empty()) {
+                    const size_t offset = index * 3;
+                    const glm::vec3 source(normals[offset], normals[offset + 1], normals[offset + 2]);
+                    const glm::vec3 transformed = normalTransform * source;
+                    if (glm::dot(transformed, transformed) > 1e-12f) normal = glm::normalize(transformed);
+                }
+                vertices.push_back({positionsWorld[corner], normal,
+                                    glm::vec2(uvs[index * 2], uvs[index * 2 + 1])});
+            }
+        }
+    }
+    return true;
+}
+}
+
+bool LoadBlockModel(const std::string& path, std::vector<BlockModelVertex>& vertices,
+                    std::string& error) {
+    tinygltf::TinyGLTF loader;
+    tinygltf::Model model;
+    std::string warning;
+    loader.SetImageLoader(
+        [](tinygltf::Image* image, const int, std::string*, std::string*, int, int,
+           const unsigned char*, int, void*) {
+            if (image) {
+                image->width = 1;
+                image->height = 1;
+                image->component = 4;
+                image->bits = 8;
+                image->pixel_type = TINYGLTF_COMPONENT_TYPE_UNSIGNED_BYTE;
+                image->image.assign({255, 255, 255, 255});
+            }
+            return true;
+        },
+        nullptr);
+    const std::string extension = path.size() >= 4 ? path.substr(path.size() - 4) : std::string{};
+    const bool loaded = extension == ".glb"
+        ? loader.LoadBinaryFromFile(&model, &error, &warning, path)
+        : loader.LoadASCIIFromFile(&model, &error, &warning, path);
+    if (!loaded) return false;
+    if (model.meshes.empty()) {
+        error = "glTF block model contains no meshes.";
+        return false;
+    }
+
+    std::vector<BlockModelVertex> loadedVertices;
+    std::vector<bool> visited(model.nodes.size(), false);
+    std::function<bool(int, const glm::mat4&)> visitNode =
+        [&](int nodeIndex, const glm::mat4& parentTransform) {
+            if (nodeIndex < 0 || nodeIndex >= static_cast<int>(model.nodes.size())) {
+                error = "glTF block model scene references an invalid node.";
+                return false;
+            }
+            if (visited[static_cast<size_t>(nodeIndex)]) {
+                error = "glTF block model node hierarchy contains a cycle or duplicate reference.";
+                return false;
+            }
+            visited[static_cast<size_t>(nodeIndex)] = true;
+            const tinygltf::Node& node = model.nodes[static_cast<size_t>(nodeIndex)];
+            const glm::mat4 transform = parentTransform * NodeTransform(node);
+            if (node.mesh >= 0 && !AppendMesh(model, node.mesh, transform, loadedVertices, error))
+                return false;
+            for (int child : node.children)
+                if (!visitNode(child, transform)) return false;
+            return true;
+        };
+
+    if (model.nodes.empty()) {
+        for (size_t mesh = 0; mesh < model.meshes.size(); ++mesh)
+            if (!AppendMesh(model, static_cast<int>(mesh), glm::mat4(1.0f), loadedVertices, error))
+                return false;
+    } else {
+        int sceneIndex = model.defaultScene;
+        if (sceneIndex < 0 && !model.scenes.empty()) sceneIndex = 0;
+        std::vector<int> roots;
+        if (sceneIndex >= 0 && sceneIndex < static_cast<int>(model.scenes.size())) {
+            roots = model.scenes[static_cast<size_t>(sceneIndex)].nodes;
+        } else {
+            std::vector<bool> isChild(model.nodes.size(), false);
+            for (const tinygltf::Node& node : model.nodes)
+                for (int child : node.children)
+                    if (child >= 0 && child < static_cast<int>(isChild.size()))
+                        isChild[static_cast<size_t>(child)] = true;
+            for (size_t i = 0; i < isChild.size(); ++i)
+                if (!isChild[i]) roots.push_back(static_cast<int>(i));
+        }
+        for (int root : roots)
+            if (!visitNode(root, glm::mat4(1.0f))) return false;
+    }
+
+    if (loadedVertices.empty() || loadedVertices.size() % 3 != 0) {
+        error = "glTF block model contains no triangle geometry.";
+        return false;
+    }
+    vertices = std::move(loadedVertices);
+    return true;
+}

@@ -3,6 +3,8 @@
 #include <array>
 #include <cstdint>
 #include <functional>
+#include <optional>
+#include <vector>
 
 #include <glm/glm.hpp>
 #include <SDL3/SDL_opengl.h>
@@ -10,6 +12,9 @@
 #include "AtlasTexture.hpp"
 #include "BlockRegistry.hpp"
 #include "CubeMesh.hpp"
+
+class Shader;
+class TransparentRenderQueue;
 
 // A fixed 16×16×16 region of blocks that share a single combined GPU mesh.
 class Chunk {
@@ -25,20 +30,28 @@ public:
     bool HasBlock(int lx, int ly, int lz) const;
     uint32_t GetBlockID(int lx, int ly, int lz) const;
     uint8_t GetBlockRotation(int lx, int ly, int lz) const;
-    void SetBlock(int lx, int ly, int lz, uint32_t blockID, uint8_t rotation = 0);
+    uint8_t GetBlockLayers(int lx, int ly, int lz) const;
+    void SetBlock(int lx, int ly, int lz, uint32_t blockID, uint8_t rotation = 0, uint8_t layers = 0);
+    bool SetBlockLayers(int lx, int ly, int lz, uint8_t layers);
     bool RemoveBlock(int lx, int ly, int lz);
 
     void MarkDirty() { dirty_ = true; }
     bool IsDirty() const { return dirty_; }
 
-    // Rebuilds the combined vertex mesh.  hasBlockAtWorld is queried for neighbour
-    // lookups that cross chunk boundaries.  chunkOrigin is this chunk's world origin.
-    bool RebuildMesh(glm::ivec3 chunkOrigin, const AtlasTexture& atlas, const BlockRegistry& registry,
-                     const std::function<bool(glm::ivec3)>& hasBlockAtWorld);
+    struct Neighbor {
+        uint32_t blockID;
+        uint8_t layers;
+    };
 
-    void Draw() const;
+    bool RebuildMesh(glm::ivec3 chunkOrigin, const AtlasTexture& atlas, const BlockRegistry& registry,
+                     const std::function<std::optional<Neighbor>(glm::ivec3)>& neighborAtWorld);
+
+    void DrawOpaque() const;
+    void DrawCutout() const;
+    bool HasCutoutFaces() const { return cutoutIndexCount_ > 0; }
     void DrawShadow() const;
     void DrawWireframe() const;
+    void QueueTransparentFaces(TransparentRenderQueue& queue, Shader& shader, glm::ivec3 origin) const;
 
     // Iterate every set block: callback(localX, localY, localZ, blockID, rotation)
     template<typename Ft>
@@ -64,6 +77,7 @@ private:
         bool     exists   = false;
         uint32_t blockID  = 0;
         uint8_t  rotation = 0;
+        uint8_t  layers = 0;
     };
 
     CellData blocks_[kSize][kSize][kSize]{};
@@ -75,4 +89,11 @@ private:
     GLuint vbo_ = 0;
     GLuint ebo_ = 0;
     int indexCount_ = 0;
+    int opaqueIndexCount_ = 0;
+    int cutoutIndexCount_ = 0;
+    struct TransparentFace {
+        glm::vec3 center;
+        glm::vec3 normal;
+    };
+    std::vector<TransparentFace> transparentFaces_;
 };

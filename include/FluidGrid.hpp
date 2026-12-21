@@ -2,6 +2,7 @@
 
 #include <cstdint>
 #include <functional>
+#include <cstdint>
 #include <unordered_map>
 #include <vector>
 
@@ -12,6 +13,8 @@
 #include "BlockRegistry.hpp"
 #include "FluidRegistry.hpp"
 #include "Shader.hpp"
+
+class TransparentRenderQueue;
 
 // Stores fluid cells in a 16x16x16 chunked spatial structure.
 // Handles Minecraft-style fluid simulation and mesh generation.
@@ -26,6 +29,7 @@ public:
     FluidGrid& operator=(const FluidGrid&) = delete;
 
     void SetRegistry(const FluidRegistry* registry) { registry_ = registry; }
+    const FluidRegistry* GetRegistry() const { return registry_; }
 
     // Place a fluid at world coordinates (marks chunk dirty).
     void SetFluid(int x, int y, int z, uint32_t fluidID, uint8_t level, bool isSource = false);
@@ -58,13 +62,16 @@ public:
     void Tick(const std::function<bool(glm::ivec3)>&          hasBlockAt,
               const std::function<uint32_t(glm::ivec3)>&      getBlockID,
               const std::function<void(glm::ivec3, uint32_t)>& setBlock,
-              const BlockRegistry& blocks);
+              const BlockRegistry& blocks,
+              const std::function<float(glm::ivec3)>& temperatureAt = {},
+              double temperatureTickSeconds = 0.25);
 
-    // Render all fluid chunks. Call with depth-write disabled and blending enabled.
+    // Render all fluid chunks, or append their faces to a shared transparent pass.
     void Draw(Shader& shader, const AtlasTexture& atlas,
               const glm::mat4& projection, const glm::mat4& view,
               const glm::mat4& lightSpaceMatrix,
-              const std::function<bool(glm::ivec3)>& hasBlockAt);
+              const std::function<bool(glm::ivec3)>& hasBlockAt,
+              TransparentRenderQueue* transparentQueue = nullptr);
 
     // --- Internal accessors used by mesh generation helpers ---
     uint8_t  GetLevelAtWorld(int x, int y, int z) const;
@@ -86,8 +93,11 @@ private:
         GLuint vbo      = 0;
         GLuint ebo      = 0;
         int  indexCount = 0;
-        std::vector<glm::vec3> faceCenters;
-        std::vector<uint32_t> sortedIndices;
+        struct Face {
+            glm::vec3 center;
+            glm::vec3 normal;
+        };
+        std::vector<Face> faces;
     };
 
     struct IVec3Hash {
@@ -113,5 +123,6 @@ private:
     static bool LoadGLFunctions();
 
     std::unordered_map<glm::ivec3, FluidChunk, IVec3Hash> chunks_;
+    std::unordered_map<glm::ivec3, double, IVec3Hash> freezeCredits_;
     const FluidRegistry* registry_ = nullptr;
 };

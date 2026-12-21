@@ -15,6 +15,8 @@
 #include "CubeMesh.hpp"
 #include "Shader.hpp"
 
+class TransparentRenderQueue;
+
 // A voxel grid backed by 16×16×16 chunks, each sharing one combined GPU mesh.
 class Grid {
     struct IVec3Hash {
@@ -28,14 +30,18 @@ public:
 
     // Add a block at integer grid coordinates (x, y, z) using a registered block ID.
     // Returns false if a block already exists there.
-    bool AddBlock(int x, int y, int z, uint32_t blockID, uint8_t rotation = 0);
+    bool AddBlock(int x, int y, int z, uint32_t blockID, uint8_t rotation = 0, uint8_t layers = 0);
 
     // Faster bulk variant for world generation and file loading.
     // Skips the existence check and per-block neighbor dirty-marking.
     // The caller must ensure RebuildVisibility() is called afterward.
-    void AddBlockBulk(int x, int y, int z, uint32_t blockID, uint8_t rotation = 0);
+    void AddBlockBulk(int x, int y, int z, uint32_t blockID, uint8_t rotation = 0, uint8_t layers = 0);
+    uint8_t GetBlockLayers(glm::ivec3 pos) const;
+    bool SetBlockLayers(glm::ivec3 pos, uint8_t layers);
+    bool IncrementBlockLayers(glm::ivec3 pos, uint32_t blockID);
 
-    void SetRegistry(const BlockRegistry* registry) { registry_ = registry; }
+    void SetRegistry(const BlockRegistry* registry);
+    const BlockRegistry* GetRegistry() const { return registry_; }
 
     // Remove the block at the given grid position. Returns false if no block exists there.
     bool RemoveBlock(glm::ivec3 pos);
@@ -46,12 +52,13 @@ public:
     // Draw all blocks; lazily rebuilds any dirty chunk meshes before rendering.
     void Draw(Shader& shader, const AtlasTexture& atlas,
               const glm::mat4& projection, const glm::mat4& view,
-              const glm::mat4& lightSpaceMatrix);
+              const glm::mat4& lightSpaceMatrix, TransparentRenderQueue* transparentQueue = nullptr);
 
     void DrawShadowMap(Shader& shader, const AtlasTexture& atlas, const glm::mat4& lightSpaceMatrix);
 
     // Returns true if a block occupies the given integer grid position.
     bool HasBlockAt(glm::ivec3 pos) const;
+    bool OccludesFluidAt(glm::ivec3 pos, const AtlasTexture& atlas) const;
 
     // Returns the block ID at the given position, or 0 if no block exists there.
     uint32_t GetBlockID(glm::ivec3 pos) const;
@@ -107,6 +114,7 @@ public:
     struct FloatBlock {
         glm::vec3 pos;
         uint32_t  blockID;
+        uint8_t   layers = 0;
     };
 
     // Render a list of blocks at continuous float positions using the voxel shader.
@@ -128,6 +136,12 @@ public:
     // Physics calls this when a block is found to have a solid block below it.
     void RestGravityBlock(glm::ivec3 pos) { gravityBlocks_.erase(pos); }
 
+    const std::vector<glm::ivec3>& UpdatingBlocks() const { return updatingBlocks_; }
+    uint64_t UpdatingBlocksGeneration() const { return updatingBlocksGeneration_; }
+    void RebuildUpdatingBlocks();
+    bool CheckDecayDelay(glm::ivec3 pos, uint32_t delay, bool matches);
+    bool CheckGrowthInterval(glm::ivec3 pos, double simulationTime, float intervalSeconds);
+
 private:
     static int      FloorDiv(int a, int b);
     static glm::ivec3 ChunkCoord(glm::ivec3 worldPos);
@@ -143,6 +157,8 @@ private:
         }
     }
     void MarkNeighborChunksDirty(glm::ivec3 worldPos, glm::ivec3 chunkCoord, glm::ivec3 localPos);
+    void AddUpdatingBlock(glm::ivec3 pos, uint32_t blockID);
+    void RemoveUpdatingBlock(glm::ivec3 pos);
 
     LookedAtResult FindLookedAt(const glm::vec3& rayOrigin, const glm::vec3& rayDirection,
                                  float maxDistance) const;
@@ -150,4 +166,9 @@ private:
     const BlockRegistry* registry_ = nullptr;
     std::unordered_map<glm::ivec3, std::unique_ptr<Chunk>, IVec3Hash> chunks_;
     std::unordered_set<glm::ivec3, IVec3Hash> gravityBlocks_;
+    std::vector<glm::ivec3> updatingBlocks_;
+    std::unordered_map<glm::ivec3, size_t, IVec3Hash> updatingBlockIndices_;
+    std::unordered_map<glm::ivec3, uint32_t, IVec3Hash> decayChecks_;
+    std::unordered_map<glm::ivec3, double, IVec3Hash> growthDueTimes_;
+    uint64_t updatingBlocksGeneration_ = 0;
 };

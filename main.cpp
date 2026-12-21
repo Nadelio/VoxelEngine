@@ -263,7 +263,7 @@ int main() {
 	// init fluid registry from fluids.data (optional – missing file is a warning)
 	const std::string fluidsDataPath = ResolveAssetPath("assets/data/fluids.data"sv);
 	FluidRegistry fluidRegistry;
-	if(!LoadFluids(fluidsDataPath, &blockAtlas, fluidRegistry)) {
+	if(!LoadFluids(fluidsDataPath, &blockAtlas, fluidRegistry, blockRegistry.AbsoluteIDCount())) {
 		std::fprintf(stderr, "Warning: could not load '%s', no fluids registered.\n", fluidsDataPath.c_str());
 	}
 

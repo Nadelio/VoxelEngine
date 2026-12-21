@@ -87,6 +87,7 @@ endif()
 add_executable(VoxelEngine
     main.cpp
     src/AtlasTexture.cpp
+    src/BlockModelLoader.cpp
     src/Camera.cpp
     src/Chunk.cpp
     src/CubeMesh.cpp
@@ -108,6 +109,7 @@ add_executable(VoxelEngine
     src/SkinTexture.cpp
     src/StructureFile.cpp
     src/TerrainGen.cpp
+    src/TransparentRenderQueue.cpp
     src/WorldFile.cpp
     src/WorldSession.cpp
 )
@@ -186,6 +188,7 @@ if(VOXEL_BUILD_FLUID_TESTS)
         src/FluidGrid.cpp
         src/AtlasTexture.cpp
         src/Shader.cpp
+        src/TransparentRenderQueue.cpp
         src/DataFormat.cpp
     )
     target_include_directories(FluidGridTests PRIVATE include ${GLM_ROOT} ${STB_ROOT})
@@ -193,6 +196,56 @@ if(VOXEL_BUILD_FLUID_TESTS)
     add_test(NAME fluid_simulation COMMAND FluidGridTests)
     add_test(NAME fluid_rendering COMMAND FluidGridTests --render)
     set_tests_properties(fluid_simulation fluid_rendering PROPERTIES WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}")
+endif()
+
+option(VOXEL_BUILD_BLOCK_TESTS "Build focused block update tests" OFF)
+if(VOXEL_BUILD_BLOCK_TESTS)
+    enable_testing()
+    add_executable(BlockUpdateTests
+        tests/BlockUpdateTests.cpp
+        src/AtlasTexture.cpp
+        src/BlockModelLoader.cpp
+        src/Camera.cpp
+        src/Chunk.cpp
+        src/CubeMesh.cpp
+        src/DataFormat.cpp
+        src/FluidGrid.cpp
+        src/Grid.cpp
+        src/HandModel.cpp
+        src/Physics.cpp
+        src/Shader.cpp
+        src/SkinTexture.cpp
+        src/StructureFile.cpp
+        src/TerrainGen.cpp
+        src/TransparentRenderQueue.cpp
+        src/WorldFile.cpp
+    )
+    target_include_directories(BlockUpdateTests PRIVATE include ${GLM_ROOT} ${STB_ROOT} ${tinygltf_SOURCE_DIR})
+    target_link_libraries(BlockUpdateTests PRIVATE ${SDL3_LINK_TARGET} OpenGL::GL)
+    add_test(NAME block_updates COMMAND BlockUpdateTests)
+    add_test(NAME block_rendering COMMAND BlockUpdateTests --render)
+    set_tests_properties(block_updates block_rendering PROPERTIES WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}")
+endif()
+
+option(VOXEL_BUILD_TRANSLUCENCY_TESTS "Build translucent rendering tests" OFF)
+if(VOXEL_BUILD_TRANSLUCENCY_TESTS)
+    enable_testing()
+    add_executable(TranslucencyTests
+        tests/TranslucencyTests.cpp
+        src/AtlasTexture.cpp
+        src/Camera.cpp
+        src/Chunk.cpp
+        src/CubeMesh.cpp
+        src/DataFormat.cpp
+        src/FluidGrid.cpp
+        src/Grid.cpp
+        src/Shader.cpp
+        src/TransparentRenderQueue.cpp
+    )
+    target_include_directories(TranslucencyTests PRIVATE include ${GLM_ROOT} ${STB_ROOT})
+    target_link_libraries(TranslucencyTests PRIVATE ${SDL3_LINK_TARGET} OpenGL::GL)
+    add_test(NAME translucency_rendering COMMAND TranslucencyTests)
+    set_tests_properties(translucency_rendering PROPERTIES WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}")
 endif()
 
 if(WIN32)

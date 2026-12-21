@@ -1,5 +1,7 @@
 #pragma once
 
+#include <unordered_map>
+
 #include <SDL3/SDL.h>
 
 #include "AppContext.hpp"
@@ -15,6 +17,15 @@
 //   - 3D world rendering
 //   - in-world ImGui overlay (debug window, hotbar, pause menu)
 struct WorldSession {
+	struct IVec3Hash {
+		size_t operator()(const glm::ivec3& v) const noexcept {
+			size_t h = static_cast<size_t>(v.x) * 2654435761u;
+			h ^= static_cast<size_t>(v.y) * 805459861u;
+			h ^= static_cast<size_t>(v.z) * 3674653429u;
+			return h;
+		}
+	};
+
 	// Debug-view toggles
 	bool debugView          = true;
 	bool debugWireframe     = false;
@@ -41,6 +52,8 @@ struct WorldSession {
 	// Accumulated mouse motion for the current frame (reset at frame start by caller)
 	float mouseDeltaX = 0.0f;
 	float mouseDeltaY = 0.0f;
+	double temperatureTickAccum_ = 0.0;
+	std::unordered_map<glm::ivec3, double, IVec3Hash> iceThawCredits_;
 
 	// Called when transitioning from a menu into gameplay.
 	// Sets spawn position, world save path, and enables mouse capture.
@@ -57,6 +70,7 @@ struct WorldSession {
 
 private:
 	void UpdateFluidState(AppContext& ctx, bool sprinting);
+	void StepTemperatureTransforms(double dt, AppContext& ctx);
 	bool EnsureShadowResources();
 	glm::mat4 BuildLightSpaceMatrix(const AppContext& ctx) const;
 	void RenderShadowPass(const AppContext& ctx, const glm::mat4& lightSpaceMatrix, int winW, int winH);

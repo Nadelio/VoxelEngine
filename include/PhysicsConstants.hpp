@@ -1,5 +1,8 @@
 #pragma once
 
+#include <cmath>
+#include <cstdio>
+#include <limits>
 #include <string>
 
 #include "DataFormat.hpp"
@@ -16,6 +19,7 @@ struct PhysicsConstants {
     float groundFriction        = 15.0f;
     float maxVelocity           =  6.0f;
     float fallingBlockFallSpeed =  5.0f;
+    float stepHeight            =  0.5f;
 
     float standHeight       = 1.50f;
     float standEyeFromFeet  = 1.35f;
@@ -32,10 +36,26 @@ struct PhysicsConstants {
 };
 
 // Loads key : value pairs from a DataFormat file into 'out'.
-// Unknown keys are silently ignored. Returns false if the file cannot be opened.
+// Unknown keys are silently ignored. Returns false for an unreadable file or invalid step height.
 inline bool LoadPhysicsConstants(const std::string& path, PhysicsConstants& out) {
     const auto doc = DataFormat::ParseFile(path);
     if (!doc) { return false; }
+
+    if (const DataFormat::Value* v = doc->Get("step_height")) {
+        double value;
+        if (v->IsFloat()) value = v->AsFloat();
+        else if (v->IsInt()) value = static_cast<double>(v->AsInt());
+        else {
+            std::fprintf(stderr, "Invalid step_height in '%s': expected a nonnegative number.\n", path.c_str());
+            return false;
+        }
+        if (!std::isfinite(value) || value < 0.0 ||
+            value > static_cast<double>((std::numeric_limits<float>::max)())) {
+            std::fprintf(stderr, "Invalid step_height in '%s': expected a finite nonnegative number.\n", path.c_str());
+            return false;
+        }
+        out.stepHeight = static_cast<float>(value);
+    }
 
     auto readFloat = [&](const char* key, float& field) {
         if (const DataFormat::Value* v = doc->Get(key)) {

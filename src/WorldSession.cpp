@@ -25,6 +25,7 @@
 #include "Shader.hpp"
 #include "StructureFile.hpp"
 #include "TerrainGen.hpp"
+#include "TransparentRenderQueue.hpp"
 #include "WorldFile.hpp"
 
 namespace {
@@ -127,7 +128,7 @@ void WorldSession::RenderShadowPass(const AppContext& ctx, const glm::mat4& ligh
 		std::vector<Grid::FloatBlock> fallingVisual;
 		fallingVisual.reserve(ctx.physics->GetFallingBlocks().size());
 		for(const Physics::FallingBlock& fb : ctx.physics->GetFallingBlocks()) {
-			fallingVisual.push_back({fb.pos, fb.blockID});
+			fallingVisual.push_back({fb.pos, fb.blockID, fb.layers});
 		}
 		ctx.grid->DrawFloatBlocksShadow(fallingVisual, shadowShader_, lightSpaceMatrix);
 	}
@@ -168,9 +169,66 @@ void WorldSession::UpdateFluidState(AppContext& ctx, bool sprinting) {
 		: Physics::FluidState::WADING;
 }
 
+void WorldSession::StepTemperatureTransforms(double dt, AppContext& ctx) {
+	if(!ctx.grid || !ctx.blockRegistry) return;
+
+	TerrainGen::Params temperatureParams;
+	temperatureParams.seed = ctx.currentWorldHeader.seed;
+	if(ctx.currentWorldHeader.worldType == WorldFile::WorldType::SingleBiome)
+		temperatureParams.forceBiome = ctx.currentWorldHeader.singleBiome;
+
+	const auto temperatureAt = [&](const glm::ivec3& pos) {
+		return TerrainGen::SampleTemperature(
+			static_cast<float>(pos.x), static_cast<float>(pos.z), temperatureParams);
+	};
+
+	std::unordered_map<glm::ivec3, double, IVec3Hash> nextThawCredits;
+	const std::vector<glm::ivec3> updatingBlocks = ctx.grid->UpdatingBlocks();
+	for(const glm::ivec3& pos : updatingBlocks) {
+		const uint32_t blockID = ctx.grid->GetBlockID(pos);
+		const BlockData* block = ctx.blockRegistry->Get(blockID);
+		if(!block || !block->temperatureTransform.enabled) continue;
+
+		const float temperature = temperatureAt(pos);
+		const BlockTemperatureRule& rule = block->temperatureTransform;
+		if(temperature < rule.temperatureMin || temperature > rule.temperatureMax) {
+			iceThawCredits_.erase(pos);
+			continue;
+		}
+
+		double& credits = iceThawCredits_[pos];
+		credits += dt;
+		nextThawCredits[pos] = credits;
+		if(credits < std::max(0.1f, rule.delaySeconds)) return;
+
+		uint32_t fluidID = rule.replacementID;
+		if(!rule.replacementName.empty()) {
+			const FluidData* fluid = ctx.fluidRegistry
+				? ctx.fluidRegistry->GetByName(rule.replacementName)
+				: nullptr;
+			if(fluid) fluidID = fluid->fluidID;
+		}
+
+		const FluidData* replacement = ctx.fluidRegistry
+			? ctx.fluidRegistry->Get(fluidID)
+			: nullptr;
+		if(!replacement) continue;
+
+		if(ctx.grid->RemoveBlock(pos)) {
+			ctx.fluidGrid->SetFluid(pos.x, pos.y, pos.z, fluidID,
+			                        static_cast<uint8_t>(replacement->sourceLevel), true);
+			ctx.fluidGrid->MarkAllDirty();
+		}
+		iceThawCredits_.erase(pos);
+	}
+	iceThawCredits_ = std::move(nextThawCredits);
+}
+
 void WorldSession::Enter(AppContext& ctx, const WorldFile::Header& header, const std::string& savePath) {
 	ctx.currentSeed        = header.seed;
 	ctx.currentWorldHeader = header;
+	temperatureTickAccum_ = 0.0;
+	iceThawCredits_.clear();
 	if (!savePath.empty()) {
 		ctx.worldSavePath = savePath;
 	} else {
@@ -337,8 +395,10 @@ void WorldSession::ProcessEvent(const SDL_Event& event, AppContext& ctx) {
 				std::fprintf(stderr, "Warning: hot-reload failed for '%s'\n", ctx.physicsConstantsPath.c_str());
 			}
 			// Hot-reload blocks
-			ctx.blockRegistry->Clear();
-			if(LoadBlocks(ctx.blocksDataPath, ctx.blockAtlas, *ctx.blockRegistry)) {
+			BlockRegistry reloadedBlocks;
+			if(LoadBlocks(ctx.blocksDataPath, ctx.blockAtlas, reloadedBlocks)) {
+				*ctx.blockRegistry = std::move(reloadedBlocks);
+				ctx.grid->RebuildUpdatingBlocks();
 				ctx.grid->RebuildVisibility();
 				std::fprintf(stderr, "Hot-reloaded blocks.data\n");
 			} else {
@@ -346,7 +406,8 @@ void WorldSession::ProcessEvent(const SDL_Event& event, AppContext& ctx) {
 			}
 			// Hot-reload fluids
 			ctx.fluidRegistry->Clear();
-			if(LoadFluids(ctx.fluidsDataPath, ctx.blockAtlas, *ctx.fluidRegistry)) {
+			if(LoadFluids(ctx.fluidsDataPath, ctx.blockAtlas, *ctx.fluidRegistry,
+						  ctx.blockRegistry->AbsoluteIDCount())) {
 				ctx.fluidGrid->SetRegistry(ctx.fluidRegistry);
 				ctx.fluidGrid->MarkAllDirty();
 				std::fprintf(stderr, "Hot-reloaded fluids.data\n");
@@ -457,9 +518,13 @@ void WorldSession::ProcessEvent(const SDL_Event& event, AppContext& ctx) {
 				}
 			} else if(event.button.button == SDL_BUTTON_RIGHT) {
 				if(hit.hit && hit.faceIndex >= 0) {
-					const glm::ivec3 placePos = hit.blockPos + kFaceOffset[hit.faceIndex];
-					if(!ctx.grid->HasBlockAt(placePos) && placePos.y < 513) {
-						const uint32_t selectedBlockID = ctx.hotbar->CurrentBlockID();
+					const uint32_t selectedBlockID = ctx.hotbar->CurrentBlockID();
+					const BlockData* selectedBlock = ctx.blockRegistry->Get(selectedBlockID);
+					const bool stackHit = hit.faceIndex == 2 && selectedBlock &&
+						hit.blockID == selectedBlockID && selectedBlock->layers.enabled &&
+						ctx.grid->GetBlockLayers(hit.blockPos) < selectedBlock->layers.maxLayers;
+					const glm::ivec3 placePos = stackHit ? hit.blockPos : hit.blockPos + kFaceOffset[hit.faceIndex];
+					if(placePos.y < 513) {
 						if(selectedBlockID != 0u || ctx.hotbar->SlotHasBlock(ctx.hotbar->SelectedSlot())) {
 							if(ctx.physics->CanPlaceBlockAt(*ctx.player, *ctx.camera, placePos)) {
 							if (ctx.fluidRegistry && ctx.fluidGrid &&
@@ -470,6 +535,16 @@ void WorldSession::ProcessEvent(const SDL_Event& event, AppContext& ctx) {
 								                        static_cast<uint8_t>(fd->sourceLevel),
 								                        /*isSource=*/true);
 							} else {
+								if(ctx.grid->HasBlockAt(placePos) &&
+								   ctx.grid->IncrementBlockLayers(placePos, selectedBlockID)) {
+									if (ctx.fluidGrid) ctx.fluidGrid->MarkAllDirty();
+									handModel_.TriggerSwing();
+									return;
+								}
+								if(ctx.grid->HasBlockAt(placePos)) {
+									handModel_.TriggerSwing();
+									return;
+								}
 								uint8_t rotation = 0;
 								if(const BlockData* bd = ctx.blockRegistry->Get(selectedBlockID); bd && bd->canRotate.any()) {
 									// hit.faceIndex: 0=+X, 1=-X, 2=+Y, 3=-Y, 4=+Z, 5=-Z
@@ -484,7 +559,10 @@ void WorldSession::ProcessEvent(const SDL_Event& event, AppContext& ctx) {
 										default: break;
 									}
 								}
-								ctx.grid->AddBlock(placePos.x, placePos.y, placePos.z, selectedBlockID, rotation);
+								uint8_t layers = 0;
+								if(selectedBlock)
+									layers = selectedBlock->layers.RandomPlacedLayers();
+								ctx.grid->AddBlock(placePos.x, placePos.y, placePos.z, selectedBlockID, rotation, layers);
 								if (ctx.fluidGrid) ctx.fluidGrid->MarkAllDirty();
 							}
 							handModel_.TriggerSwing();
@@ -584,9 +662,26 @@ bool WorldSession::Frame(double dt, int displayedFps, int winW, int winH, AppCon
 		}
 		crawlToggleThisFrame = false;
 		ctx.physics->StepBlockGravity(static_cast<float>(dt));
+		TerrainGen::Params growthParams;
+		growthParams.seed = ctx.currentWorldHeader.seed;
+		if(ctx.currentWorldHeader.worldType == WorldFile::WorldType::SingleBiome)
+			growthParams.forceBiome = ctx.currentWorldHeader.singleBiome;
+		if(ctx.currentWorldHeader.worldType == WorldFile::WorldType::Superflat)
+			growthParams.superflatLayers = ctx.currentWorldHeader.superflatLayers;
+		ctx.physics->StepBlockUpdates(static_cast<float>(dt), [&](glm::ivec3 pos) {
+			return TerrainGen::GetBiomeAt(static_cast<float>(pos.x), static_cast<float>(pos.z),
+			                              ctx.biomeRegistry, growthParams);
+		});
 		ctx.physics->UpdateFallingBlocks(static_cast<float>(dt));
 		ctx.physics->ForceEntityUpIfInsideBlock(*ctx.player);
 		UpdateFluidState(ctx, isSprinting_);
+
+		temperatureTickAccum_ += dt;
+		constexpr double kTemperatureTickInterval = 1.0;
+		if(temperatureTickAccum_ >= kTemperatureTickInterval) {
+			temperatureTickAccum_ -= kTemperatureTickInterval;
+			StepTemperatureTransforms(kTemperatureTickInterval, ctx);
+		}
 
 		if (ctx.fluidGrid && ctx.fluidRegistry && !ctx.fluidRegistry->Fluids().empty()) {
 			fluidTickAccum_ += dt;
@@ -597,11 +692,23 @@ bool WorldSession::Frame(double dt, int displayedFps, int winW, int winH, AppCon
 					[&](glm::ivec3 pos) { return ctx.grid->HasBlockAt(pos); },
 					[&](glm::ivec3 pos) { return ctx.grid->GetBlockID(pos); },
 					[&](glm::ivec3 pos, uint32_t blockID) {
-						ctx.grid->AddBlock(pos.x, pos.y, pos.z, blockID);
+						const BlockData* block = ctx.blockRegistry->Get(blockID);
+						if(!ctx.grid->AddBlock(pos.x, pos.y, pos.z, blockID, 0,
+						                       block ? block->layers.RandomPlacedLayers() : 0))
+							std::fprintf(stderr, "Failed to place interaction block at (%d, %d, %d).\n", pos.x, pos.y, pos.z);
 						ctx.fluidGrid->RemoveFluid(pos.x, pos.y, pos.z);
 						ctx.fluidGrid->MarkAllDirty();
 					},
-					*ctx.blockRegistry
+					*ctx.blockRegistry,
+					[&](glm::ivec3 pos) {
+						TerrainGen::Params params;
+						params.seed = ctx.currentWorldHeader.seed;
+						if(ctx.currentWorldHeader.worldType == WorldFile::WorldType::SingleBiome)
+							params.forceBiome = ctx.currentWorldHeader.singleBiome;
+						return TerrainGen::SampleTemperature(
+							static_cast<float>(pos.x), static_cast<float>(pos.z), params);
+					},
+					kFluidTickInterval
 				);
 			}
 		}
@@ -707,11 +814,12 @@ bool WorldSession::Frame(double dt, int displayedFps, int winW, int winH, AppCon
 	}
 
 	if(!(debugView && debugWireframeOnly)) {
-		ctx.grid->Draw(*ctx.defaultShader, *ctx.blockAtlas, proj, view, lightSpaceMatrix);
+		TransparentRenderQueue transparentQueue;
+		ctx.grid->Draw(*ctx.defaultShader, *ctx.blockAtlas, proj, view, lightSpaceMatrix, &transparentQueue);
 
 		std::vector<Grid::FloatBlock> fallingVisual;
 		for(const Physics::FallingBlock& fb : ctx.physics->GetFallingBlocks()) {
-			fallingVisual.push_back({fb.pos, fb.blockID});
+			fallingVisual.push_back({fb.pos, fb.blockID, fb.layers});
 		}
 		ctx.grid->DrawFloatBlocks(fallingVisual, *ctx.defaultShader, *ctx.blockAtlas, proj, view, lightSpaceMatrix);
 
@@ -732,8 +840,10 @@ bool WorldSession::Frame(double dt, int displayedFps, int winW, int winH, AppCon
 			fluidShader_.SetFloat("uFluidAlpha", 0.82f);
 			fluidShader_.SetInt("uShadowMap", 1);
 			ctx.fluidGrid->Draw(fluidShader_, *ctx.blockAtlas, proj, view, lightSpaceMatrix,
-			                    [&](glm::ivec3 pos) { return ctx.grid->HasBlockAt(pos); });
+			                    [&](glm::ivec3 pos) { return ctx.grid->OccludesFluidAt(pos, *ctx.blockAtlas); },
+			                    &transparentQueue);
 		}
+		transparentQueue.Draw(*ctx.blockAtlas, proj, view);
 	}
 
 	

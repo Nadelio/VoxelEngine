@@ -5,7 +5,7 @@
 # A fluid can have 0 or more interaction entries
 
 fluid: {
-    id: 13
+    id: 1 # local fluid ID; runtime appends the registered block ID count
     name: "LAVA"
     source_level: 6
     creates_sources: false
@@ -33,7 +33,7 @@ fluid: {
 }
 
 fluid: {
-    id: 12 # fluids and blocks share ID space
+    id: 2 # local fluid ID; runtime appends the registered block ID count
     name: "WATER" # name of fluid
     source_level: 8 # how many levels the fluid has before not being able to spread any farther
     creates_sources: true # whether or not two fluid sources one block from eachother will create a source in-between them
@@ -45,7 +45,13 @@ fluid: {
     entry: { # a fluid-block interaction entry
         block: "SNOW"
         direction: tag[sides]
-        change_to: "SNOW"
+        change_to: "ICE"
+    }
+    temperature_transform : {
+        temp : -1.0..-0.5,
+        replacement : "ICE",
+        delay : 120.0,
+        require_above : "ICE"
     }
     # entry: { # a fluid-group interaction entry
     #     group: STONE # groups can be either fluid groups or block groups

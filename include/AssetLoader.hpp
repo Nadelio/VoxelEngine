@@ -1,15 +1,48 @@
 #pragma once
 
 #include <array>
+#include <cmath>
 #include <cstdio>
+#include <filesystem>
+#include <initializer_list>
+#include <limits>
 #include <string>
 
 #include "AtlasTexture.hpp"
 #include "BiomeRegistry.hpp"
+#include "BlockModelLoader.hpp"
 #include "BlockRegistry.hpp"
 #include "DataFormat.hpp"
 #include "FluidRegistry.hpp"
 #include "TerrainGen.hpp"
+
+inline bool ParseBlockDecayDirections(const DataFormat::Value& value, std::array<bool, 6>& directions) {
+	if(!value.IsArray() || value.AsArray().elemType != DataFormat::TypedArray::ElemType::Tag ||
+	   value.AsArray().elements.empty()) return false;
+	for(const auto& elem : value.AsArray().elements) {
+		if(!elem || !elem->IsTag()) return false;
+		const std::string& tag = elem->AsTag().name;
+		if(tag == "all") {
+			directions.fill(true);
+		} else if(tag == "sides") {
+			directions[static_cast<size_t>(CubeFace::Front)] = true;
+			directions[static_cast<size_t>(CubeFace::Back)] = true;
+			directions[static_cast<size_t>(CubeFace::Left)] = true;
+			directions[static_cast<size_t>(CubeFace::Right)] = true;
+		} else {
+			CubeFace face;
+			if      (tag == "top")    face = CubeFace::Top;
+			else if (tag == "bottom") face = CubeFace::Bottom;
+			else if (tag == "left")   face = CubeFace::Left;
+			else if (tag == "right")  face = CubeFace::Right;
+			else if (tag == "front")  face = CubeFace::Front;
+			else if (tag == "back")   face = CubeFace::Back;
+			else return false;
+			directions[static_cast<size_t>(face)] = true;
+		}
+	}
+	return true;
+}
 
 // Parses a blocks.data file and registers all groups and block definitions
 // into `registry`. Returns false on failure.
@@ -50,6 +83,20 @@ inline bool LoadBlocks(const std::string& path, const AtlasTexture* atlas, Block
 			t.biomes.push_back("all");
 		}
 		return t;
+	};
+
+	auto parseSingleName = [](const DataFormat::Value& value, std::string& name) {
+		const DataFormat::Value* v = &value;
+		if(v->IsArray()) {
+			const auto& arr = v->AsArray();
+			if(arr.elemType != DataFormat::TypedArray::ElemType::Tag ||
+			   arr.elements.size() != 1 || !arr.elements[0]) return false;
+			v = arr.elements[0].get();
+		}
+		if(v->IsTag()) name = v->AsTag().name;
+		else if(v->IsString()) name = v->AsString();
+		else return false;
+		return !name.empty();
 	};
 
 	for(const auto& [key, val] : doc->entries) {
@@ -103,6 +150,79 @@ inline bool LoadBlocks(const std::string& path, const AtlasTexture* atlas, Block
 		blockDef.faceTiles         = ftm;
 		blockDef.atlas             = atlas;
 		blockDef.affectedByGravity = gravity;
+		if(const auto* v = obj.Get("friction"); v) {
+			if(v->IsFloat()) blockDef.friction = static_cast<float>(v->AsFloat());
+			else if(v->IsInt()) blockDef.friction = static_cast<float>(v->AsInt());
+		}
+		if(const auto* v = obj.Get("transparent"); v && v->IsBool())
+			blockDef.transparent = v->AsBool();
+
+		if(const auto* v = obj.Get("layers")) {
+			if(!v->IsObject()) {
+				std::fprintf(stderr, "Invalid layers for block %s; expected an object.\n", name.c_str());
+				return false;
+			}
+			blockDef.layers.enabled = true;
+			const DataFormat::Object& layers = v->AsObject();
+			for(const auto& [key, value] : layers.entries) {
+				(void)value;
+				if(key != "min" && key != "max" && key != "default" &&
+				   key != "placed" && key != "generation" &&
+				   key != "layers_min" && key != "layers_max" &&
+				   key != "layers_default" && key != "layers_placed" &&
+				   key != "layers_generation") {
+					std::fprintf(stderr, "Invalid layers field %s for block %s.\n", key.c_str(), name.c_str());
+					return false;
+				}
+			}
+
+			auto readLayerCount = [&](std::initializer_list<const char*> keys, uint8_t& field) {
+				for(const char* key : keys) {
+					if(const auto* lv = layers.Get(key)) {
+						if(!lv->IsInt() || lv->AsInt() < 1 || lv->AsInt() > 16) return false;
+						const int64_t value = lv->AsInt();
+						field = static_cast<uint8_t>(value);
+						break;
+					}
+				}
+				return true;
+			};
+			if(!readLayerCount({"min", "layers_min"}, blockDef.layers.minLayers) ||
+			   !readLayerCount({"max", "layers_max"}, blockDef.layers.maxLayers) ||
+			   !readLayerCount({"default", "layers_default"}, blockDef.layers.defaultLayers)) {
+				std::fprintf(stderr, "Invalid layer count for block %s.\n", name.c_str());
+				return false;
+			}
+			blockDef.layers.placedLayers = blockDef.layers.maxLayers;
+			blockDef.layers.placedMax = blockDef.layers.maxLayers;
+			blockDef.layers.generationMin = blockDef.layers.defaultLayers;
+			blockDef.layers.generationMax = blockDef.layers.defaultLayers;
+
+			const DataFormat::Value* placed = layers.Get("placed");
+			if(!placed) placed = layers.Get("layers_placed");
+			const DataFormat::Value* generation = layers.Get("generation");
+			if(!generation) generation = layers.Get("layers_generation");
+			auto readRange = [&](const DataFormat::Value* value, uint8_t& low, uint8_t& high) {
+				if(!value) return true;
+				int64_t lo, hi;
+				if(value->IsInt()) lo = hi = value->AsInt();
+				else if(value->IsIntRange()) { lo = value->AsIntRange().lo; hi = value->AsIntRange().hi; }
+				else return false;
+				if(lo < blockDef.layers.minLayers || hi < lo || hi > blockDef.layers.maxLayers) return false;
+				low = static_cast<uint8_t>(lo);
+				high = static_cast<uint8_t>(hi);
+				return true;
+			};
+			if(blockDef.layers.minLayers > blockDef.layers.maxLayers ||
+			   (blockDef.layers.maxLayers != 1 && blockDef.layers.maxLayers % 2 != 0) ||
+			   blockDef.layers.defaultLayers < blockDef.layers.minLayers ||
+			   blockDef.layers.defaultLayers > blockDef.layers.maxLayers ||
+			   !readRange(placed, blockDef.layers.placedLayers, blockDef.layers.placedMax) ||
+			   !readRange(generation, blockDef.layers.generationMin, blockDef.layers.generationMax)) {
+				std::fprintf(stderr, "Invalid layer bounds for block %s.\n", name.c_str());
+				return false;
+			}
+		}
 
 		if(const auto* v = obj.Get("group"); v && v->IsArray()) {
 			for(const auto& elem : v->AsArray().elements) {
@@ -111,6 +231,208 @@ inline bool LoadBlocks(const std::string& path, const AtlasTexture* atlas, Block
 		}
 
 		blockDef.terrain = parseTerrain(obj);
+
+		if(const auto* v = obj.Get("model")) {
+			if(v->IsArray() && v->AsArray().elemType != DataFormat::TypedArray::ElemType::Tag) {
+				std::fprintf(stderr, "Invalid model for block %s; expected a model tag.\n", name.c_str());
+				return false;
+			}
+			std::string model;
+			if(!parseSingleName(*v, model) || (!v->IsArray() && !v->IsTag())) {
+				std::fprintf(stderr, "Invalid model for block %s; expected a single model tag.\n", name.c_str());
+				return false;
+			}
+			if(model == "x" || model == "cross" || model == "x_plane") blockDef.model = BlockModel::XPlane;
+			else if(model == "hash" || model == "hash_plane" || model == "#")
+				blockDef.model = BlockModel::HashPlane;
+			else if(model == "billboard") blockDef.model = BlockModel::Billboard;
+			else if(model == "custom" || model == "custom_3d" || model == "model")
+				blockDef.model = BlockModel::Custom;
+			else if(model != "cube") {
+				std::fprintf(stderr, "Unknown model tag %s for block %s.\n", model.c_str(), name.c_str());
+				return false;
+			}
+		}
+		if(const auto* v = obj.Get("custom_model"); v) {
+			if(!v->IsString() || v->AsString().empty()) {
+				std::fprintf(stderr, "Invalid custom_model for block %s; expected a nonempty path.\n", name.c_str());
+				return false;
+			}
+			blockDef.customModelPath = v->AsString();
+		}
+		if(blockDef.model == BlockModel::Custom) {
+			if(blockDef.customModelPath.empty()) {
+				std::fprintf(stderr, "Block %s uses a custom model but has no custom_model path.\n", name.c_str());
+				return false;
+			}
+			std::filesystem::path modelPath(blockDef.customModelPath);
+			if(modelPath.is_relative() && !std::filesystem::exists(modelPath))
+				modelPath = std::filesystem::path(path).parent_path() / modelPath;
+			std::string modelError;
+			if(!LoadBlockModel(modelPath.lexically_normal().string(),
+			                   blockDef.customModelVertices, modelError)) {
+				std::fprintf(stderr, "Failed to load custom model for block %s from '%s': %s\n",
+				             name.c_str(), modelPath.string().c_str(), modelError.c_str());
+				return false;
+			}
+		} else if(!blockDef.customModelPath.empty()) {
+			std::fprintf(stderr, "Block %s has custom_model but does not use a custom model tag.\n", name.c_str());
+			return false;
+		}
+
+		for(const char* field : {"decay_distance", "decay_delay", "decay_source", "decay_group",
+		                         "decay_replacement", "decay_if_direction", "decay_if_clear",
+		                         "decay_if_block_above"}) {
+			if(obj.Get(field)) {
+				std::fprintf(stderr, "Block %s has obsolete top-level %s; use a decay object.\n",
+				             name.c_str(), field);
+				return false;
+			}
+		}
+		if(const auto* decayVal = obj.Get("decay")) {
+			if(!decayVal->IsObject()) {
+				std::fprintf(stderr, "Invalid decay for block %s; expected an object.\n", name.c_str());
+				return false;
+			}
+			const DataFormat::Object& decay = decayVal->AsObject();
+			blockDef.decay.enabled = true;
+			for(const auto& [key, value] : decay.entries) {
+				(void)value;
+				if(key != "decay_distance" && key != "decay_delay" && key != "decay_source" &&
+				   key != "decay_group" && key != "decay_replacement" && key != "decay_if_direction" &&
+				   key != "decay_if_clear") {
+					std::fprintf(stderr, "Invalid decay field %s for block %s.\n", key.c_str(), name.c_str());
+					return false;
+				}
+			}
+			if(const auto* v = decay.Get("decay_distance")) {
+				if(!v->IsIntRange() || v->AsIntRange().lo < 0 ||
+				   v->AsIntRange().hi < v->AsIntRange().lo ||
+				   v->AsIntRange().hi > (std::numeric_limits<int>::max)()) {
+					std::fprintf(stderr, "Invalid decay_distance for block %s.\n", name.c_str());
+					return false;
+				}
+				blockDef.decay.distance = BlockDecayRule::DistanceRange{
+					static_cast<int>(v->AsIntRange().lo), static_cast<int>(v->AsIntRange().hi)};
+			}
+			if(const auto* v = decay.Get("decay_delay")) {
+				if(!v->IsInt() || v->AsInt() < 0 || static_cast<uint64_t>(v->AsInt()) > UINT32_MAX) {
+					std::fprintf(stderr, "Invalid decay_delay for block %s.\n", name.c_str());
+					return false;
+				}
+				blockDef.decay.delay = static_cast<uint32_t>(v->AsInt());
+			}
+			for(const auto& field : {std::pair<const char*, std::string*>("decay_source", &blockDef.decay.requiredBlockName),
+			                         {"decay_group", &blockDef.decay.requiredGroup}}) {
+				if(const auto* v = decay.Get(field.first); v && !parseSingleName(*v, *field.second)) {
+					std::fprintf(stderr, "Invalid %s for block %s.\n", field.first, name.c_str());
+					return false;
+				}
+			}
+			if(const auto* v = decay.Get("decay_replacement")) {
+				if(v->IsInt() && v->AsInt() >= 0 && static_cast<uint64_t>(v->AsInt()) <= UINT32_MAX)
+					blockDef.decay.replacementID = static_cast<uint32_t>(v->AsInt());
+				else if(!parseSingleName(*v, blockDef.decay.replacementName)) {
+					std::fprintf(stderr, "Invalid decay_replacement for block %s.\n", name.c_str());
+					return false;
+				}
+			}
+			if(const auto* v = decay.Get("decay_if_direction");
+			   v && !ParseBlockDecayDirections(*v, blockDef.decay.directions)) {
+				std::fprintf(stderr, "Invalid decay_if_direction for block %s.\n", name.c_str());
+				return false;
+			}
+			if(const auto* v = decay.Get("decay_if_clear");
+			   v && !ParseBlockDecayDirections(*v, blockDef.decay.clearDirections)) {
+				std::fprintf(stderr, "Invalid decay_if_clear for block %s.\n", name.c_str());
+				return false;
+			}
+		}
+		if(obj.Get("growth_interval") || obj.Get("growth_replacement")) {
+			std::fprintf(stderr, "Block %s has obsolete top-level growth settings; use a growth object.\n",
+			             name.c_str());
+			return false;
+		}
+		if(const auto* v = obj.Get("growth"); v) {
+			if(!v->IsObject()) {
+				std::fprintf(stderr, "Invalid growth for block %s; expected an object.\n", name.c_str());
+				return false;
+			}
+			blockDef.growth.enabled = true;
+			const DataFormat::Object& growth = v->AsObject();
+			for(const auto& [key, value] : growth.entries) {
+				(void)value;
+				if(key != "interval" && key != "replacement" && key != "biome") {
+					std::fprintf(stderr, "Invalid growth field %s for block %s.\n", key.c_str(), name.c_str());
+					return false;
+				}
+			}
+			if(const auto* biome = growth.Get("biome")) {
+				if(!biome->IsArray() || biome->AsArray().elemType != DataFormat::TypedArray::ElemType::Tag ||
+				   biome->AsArray().elements.empty()) {
+					std::fprintf(stderr, "Invalid growth biome for block %s.\n", name.c_str());
+					return false;
+				}
+				for(const auto& entry : biome->AsArray().elements)
+					blockDef.growth.biomes.push_back(entry->AsTag().name);
+			}
+			if(const auto* intervalValue = growth.Get("interval")) {
+				double interval = 0.0;
+				if(intervalValue->IsFloat()) interval = intervalValue->AsFloat();
+				else if(intervalValue->IsInt()) interval = static_cast<double>(intervalValue->AsInt());
+				else {
+					std::fprintf(stderr, "Invalid growth interval for block %s.\n", name.c_str());
+					return false;
+				}
+				if(!std::isfinite(interval) || interval <= 0.0 ||
+				   interval > static_cast<double>((std::numeric_limits<float>::max)())) {
+					std::fprintf(stderr, "Growth interval for block %s must be positive and finite.\n",
+					             name.c_str());
+					return false;
+				}
+				blockDef.growth.intervalSeconds = static_cast<float>(interval);
+			}
+			if(const auto* replacement = growth.Get("replacement")) {
+				if(replacement->IsInt() && replacement->AsInt() >= 0 &&
+				   static_cast<uint64_t>(replacement->AsInt()) <= UINT32_MAX) {
+					blockDef.growth.replacementID = static_cast<uint32_t>(replacement->AsInt());
+				} else if(!parseSingleName(*replacement, blockDef.growth.replacementName)) {
+					std::fprintf(stderr, "Invalid growth replacement for block %s.\n", name.c_str());
+					return false;
+				}
+			}
+		}
+		if(blockDef.growth.enabled && blockDef.growth.replacementName.empty() &&
+		   !blockDef.growth.replacementID && !blockDef.layers.enabled) {
+			std::fprintf(stderr, "Block %s enables growth without a replacement or layers rule.\n", name.c_str());
+			return false;
+		}
+
+		if(const auto* v = obj.Get("temperature_transform")) {
+			if(!v->IsObject()) {
+				std::fprintf(stderr, "Invalid temperature_transform for block %s; expected an object.\n", name.c_str());
+				return false;
+			}
+			const DataFormat::Object& transform = v->AsObject();
+			blockDef.temperatureTransform.enabled = true;
+			if(const auto* temp = transform.Get("temp"); temp && temp->IsFloatRange()) {
+				blockDef.temperatureTransform.temperatureMin = static_cast<float>(temp->AsFloatRange().lo);
+				blockDef.temperatureTransform.temperatureMax = static_cast<float>(temp->AsFloatRange().hi);
+			}
+			if(const auto* delay = transform.Get("delay"); delay) {
+				if(delay->IsFloat()) blockDef.temperatureTransform.delaySeconds = static_cast<float>(delay->AsFloat());
+				else if(delay->IsInt()) blockDef.temperatureTransform.delaySeconds = static_cast<float>(delay->AsInt());
+			}
+			if(const auto* replacement = transform.Get("replacement")) {
+				if(replacement->IsTag()) blockDef.temperatureTransform.replacementName = replacement->AsTag().name;
+				else if(replacement->IsString()) blockDef.temperatureTransform.replacementName = replacement->AsString();
+				else if(replacement->IsInt()) blockDef.temperatureTransform.replacementID = static_cast<uint32_t>(replacement->AsInt());
+				else {
+					std::fprintf(stderr, "Invalid temperature_transform replacement for block %s.\n", name.c_str());
+					return false;
+				}
+			}
+		}
 
 		if(const auto* v = obj.Get("gen_tag"); v && v->IsTag()) {
 			const std::string& tag = v->AsTag().name;
@@ -137,6 +459,10 @@ inline bool LoadBlocks(const std::string& path, const AtlasTexture* atlas, Block
 			std::fprintf(stderr, "Block registration failed for ID %u (%s).\n", id, name.c_str());
 			return false;
 		}
+	}
+	if(!registry.ResolveReferences()) {
+		std::fprintf(stderr, "Invalid decay block or group reference in '%s'.\n", path.c_str());
+		return false;
 	}
 	return true;
 }
@@ -167,7 +493,8 @@ inline bool LoadBiomes(const std::string& path, BiomeRegistry& registry) {
 
 // Parses a fluids.data file and registers all groups and fluid definitions
 // into `registry`. Returns false on failure.
-inline bool LoadFluids(const std::string& path, const AtlasTexture* atlas, FluidRegistry& registry) {
+inline bool LoadFluids(const std::string& path, const AtlasTexture* atlas,
+					   FluidRegistry& registry, uint32_t blockIDOffset = 0) {
 	const auto doc = DataFormat::ParseFile(path);
 	if (!doc) { return false; }
 
@@ -205,7 +532,13 @@ inline bool LoadFluids(const std::string& path, const AtlasTexture* atlas, Fluid
 		if (!idVal || !nameVal || !idVal->IsInt() || !nameVal->IsString()) continue;
 
 		FluidData fd;
-		fd.fluidID = static_cast<uint32_t>(idVal->AsInt());
+		const uint64_t localFluidID = idVal->AsInt();
+		if(localFluidID < 0 || localFluidID > UINT32_MAX ||
+		   static_cast<uint64_t>(blockIDOffset) + static_cast<uint64_t>(localFluidID) > UINT32_MAX) {
+			std::fprintf(stderr, "Fluid ID out of range for block offset %u.\n", blockIDOffset);
+			continue;
+		}
+		fd.fluidID = blockIDOffset + static_cast<uint32_t>(localFluidID);
 		fd.name    = nameVal->AsString();
 		fd.atlas   = atlas;
 
@@ -295,6 +628,38 @@ inline bool LoadFluids(const std::string& path, const AtlasTexture* atlas, Fluid
 		// Group membership
 		if (const auto* v = obj.Get("group"); v && v->IsTag())
 			fd.groups.push_back(v->AsTag().name);
+
+		if (const auto* v = obj.Get("temperature_transform")) {
+			if (!v->IsObject()) {
+				std::fprintf(stderr, "Invalid temperature_transform for fluid %s; expected an object.\n", fd.name.c_str());
+				continue;
+			}
+			const DataFormat::Object& transform = v->AsObject();
+			fd.temperatureTransform.enabled = true;
+			if (const auto* temp = transform.Get("temp"); temp && temp->IsFloatRange()) {
+				fd.temperatureTransform.temperatureMin = static_cast<float>(temp->AsFloatRange().lo);
+				fd.temperatureTransform.temperatureMax = static_cast<float>(temp->AsFloatRange().hi);
+			}
+			if (const auto* delay = transform.Get("delay"); delay) {
+				if (delay->IsFloat()) fd.temperatureTransform.delaySeconds = static_cast<float>(delay->AsFloat());
+				else if (delay->IsInt()) fd.temperatureTransform.delaySeconds = static_cast<float>(delay->AsInt());
+			}
+			if (const auto* replacement = transform.Get("replacement")) {
+				if (replacement->IsTag()) fd.temperatureTransform.replacementName = replacement->AsTag().name;
+				else if (replacement->IsString()) fd.temperatureTransform.replacementName = replacement->AsString();
+				else if (replacement->IsInt()) fd.temperatureTransform.replacementID = static_cast<uint32_t>(replacement->AsInt());
+				else {
+					std::fprintf(stderr, "Invalid temperature_transform replacement for fluid %s.\n", fd.name.c_str());
+					continue;
+				}
+			}
+			if (const auto* above = transform.Get("require_above")) {
+				if (above->IsTag()) fd.temperatureTransform.requireAboveName = above->AsTag().name;
+				else if (above->IsString()) fd.temperatureTransform.requireAboveName = above->AsString();
+			}
+			if (const auto* surface = transform.Get("surface"); surface && surface->IsBool())
+				fd.temperatureTransform.requireSurface = surface->AsBool();
+		}
 
 		if (!registry.Register(fd)) {
 			std::fprintf(stderr, "Fluid registration failed for ID %u (%s).\n", fd.fluidID, fd.name.c_str());

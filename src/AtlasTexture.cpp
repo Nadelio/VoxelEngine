@@ -32,6 +32,21 @@ bool AtlasTexture::LoadFromFile(const std::string& atlasPath) {
         return false;
     }
 
+    const int columns = width_ / MeshConstants::kTilePixelSize;
+    const int rows = height_ / MeshConstants::kTilePixelSize;
+    tileAlpha_.assign(static_cast<size_t>(columns * rows), 0);
+    for (int y = 0; y < height_; ++y) {
+        for (int x = 0; x < width_; ++x) {
+            if (x / MeshConstants::kTilePixelSize >= columns ||
+                y / MeshConstants::kTilePixelSize >= rows) continue;
+            const unsigned char alpha = pixels[(static_cast<size_t>(y) * width_ + x) * 4 + 3];
+            unsigned char& flags = tileAlpha_[static_cast<size_t>(
+                (y / MeshConstants::kTilePixelSize) * columns + x / MeshConstants::kTilePixelSize)];
+            if (alpha < 255) flags |= 1;
+            if (alpha > 0 && alpha < 255) flags |= 2;
+        }
+    }
+
     if (texture_ == 0) {
         glGenTextures(1, &texture_);
     }
@@ -56,6 +71,20 @@ bool AtlasTexture::LoadFromFile(const std::string& atlasPath) {
 
     stbi_image_free(pixels);
     return true;
+}
+
+bool AtlasTexture::TileHasTransparency(int tileX, int tileY) const {
+    const int columns = width_ / MeshConstants::kTilePixelSize;
+    const int rows = height_ / MeshConstants::kTilePixelSize;
+    return tileX >= 0 && tileX < columns && tileY >= 0 && tileY < rows &&
+           (tileAlpha_[static_cast<size_t>(tileY * columns + tileX)] & 1) != 0;
+}
+
+bool AtlasTexture::TileHasPartialAlpha(int tileX, int tileY) const {
+    const int columns = width_ / MeshConstants::kTilePixelSize;
+    const int rows = height_ / MeshConstants::kTilePixelSize;
+    return tileX >= 0 && tileX < columns && tileY >= 0 && tileY < rows &&
+           (tileAlpha_[static_cast<size_t>(tileY * columns + tileX)] & 2) != 0;
 }
 
 void AtlasTexture::Bind(GLenum textureUnit) const {

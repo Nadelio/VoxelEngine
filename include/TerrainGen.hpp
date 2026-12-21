@@ -61,7 +61,8 @@ public:
 
     // Fill fluidGrid with fluid sources at eligible positions based on registered rules.
     // Fluid depth is measured downward from sea level. Call after Generate().
-    static void GenerateFluids(FluidGrid& fluidGrid, const Grid& blockGrid,
+    static void GenerateFluids(FluidGrid& fluidGrid, Grid& blockGrid,
+                                const BlockRegistry& blockRegistry,
                                 const FluidRegistry& fluidRegistry, const BiomeRegistry* biomes,
                                 const Params& params);
 

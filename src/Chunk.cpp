@@ -1,5 +1,6 @@
 #include "Chunk.hpp"
 
+#include <algorithm>
 #include <cstdint>
 #include <vector>
 
@@ -7,6 +8,7 @@
 
 #include <glm/gtc/type_ptr.hpp>
 #include "MeshConstants.hpp"
+#include "TransparentRenderQueue.hpp"
 
 namespace {
     PFNGLGENVERTEXARRAYSPROC cglGenVertexArrays     = nullptr;
@@ -127,14 +129,27 @@ uint8_t Chunk::GetBlockRotation(int lx, int ly, int lz) const {
     return blocks_[lx][ly][lz].rotation;
 }
 
-void Chunk::SetBlock(int lx, int ly, int lz, uint32_t blockID, uint8_t rotation) {
+uint8_t Chunk::GetBlockLayers(int lx, int ly, int lz) const {
+    return blocks_[lx][ly][lz].layers;
+}
+
+void Chunk::SetBlock(int lx, int ly, int lz, uint32_t blockID, uint8_t rotation, uint8_t layers) {
     if (!blocks_[lx][ly][lz].exists) {
         ++blockCount_;
     }
     blocks_[lx][ly][lz].exists   = true;
     blocks_[lx][ly][lz].blockID  = blockID;
     blocks_[lx][ly][lz].rotation = rotation;
+    blocks_[lx][ly][lz].layers = layers;
     dirty_ = true;
+}
+
+bool Chunk::SetBlockLayers(int lx, int ly, int lz, uint8_t layers) {
+    if (!blocks_[lx][ly][lz].exists) return false;
+    if (blocks_[lx][ly][lz].layers == layers) return true;
+    blocks_[lx][ly][lz].layers = layers;
+    dirty_ = true;
+    return true;
 }
 
 bool Chunk::RemoveBlock(int lx, int ly, int lz) {
@@ -146,21 +161,49 @@ bool Chunk::RemoveBlock(int lx, int ly, int lz) {
 }
 
 bool Chunk::RebuildMesh(glm::ivec3 chunkOrigin, const AtlasTexture& atlas, const BlockRegistry& registry,
-                         const std::function<bool(glm::ivec3)>& hasBlockAtWorld) {
+                         const std::function<std::optional<Neighbor>(glm::ivec3)>& neighborAtWorld) {
     std::vector<float>    vertices;
     std::vector<uint32_t> indices;
+    std::vector<uint32_t> cutoutIndices;
+    std::vector<uint32_t> transparentIndices;
+    transparentFaces_.clear();
 
     const int atlasW = atlas.Width()  > 0 ? atlas.Width()  : 1;
     const int atlasH = atlas.Height() > 0 ? atlas.Height() : 1;
     const float tileW = static_cast<float>(MeshConstants::kTilePixelSize) / static_cast<float>(atlasW);
     const float tileH = static_cast<float>(MeshConstants::kTilePixelSize) / static_cast<float>(atlasH);
 
+    const auto neighborAt = [&](glm::ivec3 pos) -> std::optional<Neighbor> {
+        if (pos.x >= 0 && pos.x < kSize && pos.y >= 0 && pos.y < kSize &&
+            pos.z >= 0 && pos.z < kSize) {
+            const CellData& cell = blocks_[pos.x][pos.y][pos.z];
+            if (cell.exists) return Neighbor{cell.blockID, cell.layers};
+            return std::nullopt;
+        }
+        return neighborAtWorld(chunkOrigin + pos);
+    };
+    const auto heightOf = [](const BlockData& block, uint8_t layers) {
+        return block.layers.Height(layers);
+    };
+    const auto seeThrough = [&](const BlockData& block) {
+        return block.IsSeeThrough(atlas);
+    };
+    const auto blocksFace = [&](const BlockData& current, const Neighbor& neighbor) {
+        const BlockData* other = registry.Get(neighbor.blockID);
+        if (!other) return true;
+        if (other->model != BlockModel::Cube && other->model != BlockModel::Custom) return false;
+        if (seeThrough(current)) return current.blockID == other->blockID;
+        return !seeThrough(*other);
+    };
+
     struct MaskCell {
         bool  exists = false;
         int   tileX  = 0;
         int   tileY  = 0;
+        int   renderPass = 0;
         bool operator==(const MaskCell& o) const {
-            return exists == o.exists && (!exists || (tileX == o.tileX && tileY == o.tileY));
+            return exists == o.exists && (!exists || (tileX == o.tileX && tileY == o.tileY &&
+                                                       renderPass == o.renderPass));
         }
     };
 
@@ -184,25 +227,32 @@ bool Chunk::RebuildMesh(glm::ivec3 chunkOrigin, const AtlasTexture& atlas, const
                 glm::ivec3 np = lp;
                 np[N] += fi.normalDir;
 
-                bool neighborSolid;
-                if (np.x >= 0 && np.x < kSize &&
-                    np.y >= 0 && np.y < kSize &&
-                    np.z >= 0 && np.z < kSize) {
-                    neighborSolid = blocks_[np.x][np.y][np.z].exists;
-                } else {
-                    neighborSolid = hasBlockAtWorld(chunkOrigin + np);
-                }
-
-                if (neighborSolid) { mask[u][v] = {}; continue; }
-
                 const uint32_t blockID = blocks_[lp.x][lp.y][lp.z].blockID;
                 const BlockData* blockData = registry.Get(blockID);
                 if (!blockData) { mask[u][v] = {}; continue; }
+                if (heightOf(*blockData, blocks_[lp.x][lp.y][lp.z].layers) < 1.0f) {
+                    mask[u][v] = {}; continue;
+                }
+                if (const auto neighbor = neighborAt(np); neighbor && blocksFace(*blockData, *neighbor)) {
+                    const BlockData* other = registry.Get(neighbor->blockID);
+                    const float neighborHeight = other ? heightOf(*other, neighbor->layers) : 1.0f;
+                    if (neighborHeight >= 1.0f || f == 4) {
+                        mask[u][v] = {}; continue;
+                    }
+                }
+                if (blockData->model != BlockModel::Cube &&
+                    (blockData->model != BlockModel::Custom ||
+                     !blockData->customModelVertices.empty())) {
+                    mask[u][v] = {};
+                    continue;
+                }
 
                 const uint8_t rot = blocks_[lp.x][lp.y][lp.z].rotation;
                 const int srcFace = (rot < 6) ? kFaceRemap[rot][f] : f;
                 const FaceTile& tile = blockData->faceTiles.at(static_cast<std::size_t>(srcFace));
-                mask[u][v] = {true, tile.x, tile.y};
+                const int pass = atlas.TileHasPartialAlpha(tile.x, tile.y) ? 2 :
+                                 (seeThrough(*blockData) ? 1 : 0);
+                mask[u][v] = {true, tile.x, tile.y, pass};
             }}
 
             memset(visited, 0, sizeof(visited));
@@ -269,16 +319,241 @@ bool Chunk::RebuildMesh(glm::ivec3 chunkOrigin, const AtlasTexture& atlas, const
                     vertices.push_back(normal.z);
                 }
 
-                indices.push_back(baseIndex + 0);
-                indices.push_back(baseIndex + 1);
-                indices.push_back(baseIndex + 2);
-                indices.push_back(baseIndex + 2);
-                indices.push_back(baseIndex + 3);
-                indices.push_back(baseIndex + 0);
+                auto& destination = cell.renderPass == 2 ? transparentIndices :
+                                    (cell.renderPass == 1 ? cutoutIndices : indices);
+                destination.insert(destination.end(), {baseIndex, baseIndex + 1, baseIndex + 2,
+                                                       baseIndex + 2, baseIndex + 3, baseIndex});
+                if (cell.renderPass == 2) {
+                    glm::vec3 center{};
+                    center[N] = dFace;
+                    center[U] = (uLow + uHigh) * 0.5f;
+                    center[V] = (vLow + vHigh) * 0.5f;
+                    glm::vec3 normal(0.0f);
+                    normal[N] = static_cast<float>(fi.normalDir);
+                    transparentFaces_.push_back({center + glm::vec3(chunkOrigin), normal});
+                }
             }}
         }
     }
 
+    const auto appendQuad = [&](const glm::vec3& a, const glm::vec3& b,
+                                const glm::vec3& c, const glm::vec3& d,
+                                const float u0, const float v0,
+                                const float u1, const float v1, bool blended, float height) {
+        const glm::vec3 ab = b - a;
+        const glm::vec3 ac = c - a;
+        glm::vec3 normal = glm::normalize(glm::cross(ab, ac));
+        if (glm::dot(normal, a) < 0.0f) normal = -normal;
+
+        const uint32_t baseIndex = static_cast<uint32_t>(vertices.size() / 10);
+        const glm::vec3 corners[4] = {a, b, c, d};
+        const float clippedV = v1 - (v1 - v0) * height;
+        const float uvs[4][2] = {{u0, v1}, {u1, v1}, {u1, clippedV}, {u0, clippedV}};
+        for (int vi = 0; vi < 4; ++vi) {
+            vertices.push_back(corners[vi].x);
+            vertices.push_back(corners[vi].y);
+            vertices.push_back(corners[vi].z);
+            vertices.push_back(uvs[vi][0]);
+            vertices.push_back(uvs[vi][1]);
+            vertices.push_back(u0);
+            vertices.push_back(v0);
+            vertices.push_back(normal.x);
+            vertices.push_back(normal.y);
+            vertices.push_back(normal.z);
+        }
+        auto& destination = blended ? transparentIndices : cutoutIndices;
+        destination.insert(destination.end(), {baseIndex, baseIndex + 1, baseIndex + 2,
+                                               baseIndex + 2, baseIndex + 3, baseIndex});
+        if (blended) transparentFaces_.push_back({(a + b + c + d) * 0.25f + glm::vec3(chunkOrigin), normal});
+    };
+
+    const auto appendBillboard = [&](const glm::vec3& center, const float u0, const float v0,
+                                     const float u1, const float v1, bool blended, float height) {
+        const uint32_t baseIndex = static_cast<uint32_t>(vertices.size() / 10);
+        constexpr float kHalfWidth = 0.45f;
+        const float kHalfHeight = 0.5f * height;
+        const float offsets[4][2] = {
+            {-kHalfWidth, -kHalfHeight}, {kHalfWidth, -kHalfHeight},
+            {kHalfWidth, kHalfHeight}, {-kHalfWidth, kHalfHeight}
+        };
+        const float clippedV = v1 - (v1 - v0) * height;
+        const float uvs[4][2] = {{u0, v1}, {u1, v1}, {u1, clippedV}, {u0, clippedV}};
+        for (int i = 0; i < 4; ++i) {
+            vertices.insert(vertices.end(), {center.x, center.y, center.z,
+                uvs[i][0], uvs[i][1], u0, v0, offsets[i][0], offsets[i][1], 2.0f});
+        }
+        auto& destination = blended ? transparentIndices : cutoutIndices;
+        destination.insert(destination.end(), {baseIndex, baseIndex + 1, baseIndex + 2,
+                                               baseIndex + 2, baseIndex + 3, baseIndex});
+        if (blended)
+            transparentFaces_.push_back({center + glm::vec3(chunkOrigin), glm::vec3(0.0f, 0.0f, 1.0f)});
+    };
+
+    for (int lx = 0; lx < kSize; ++lx)
+    for (int ly = 0; ly < kSize; ++ly)
+    for (int lz = 0; lz < kSize; ++lz) {
+        const CellData& cell = blocks_[lx][ly][lz];
+        if (!cell.exists) continue;
+        const BlockData* blockData = registry.Get(cell.blockID);
+        if (!blockData || blockData->model != BlockModel::Custom ||
+            blockData->customModelVertices.empty()) continue;
+
+        const FaceTile& tile = blockData->faceTiles[4];
+        const float tileU = static_cast<float>(tile.x) * tileW;
+        const float tileV = static_cast<float>(tile.y) * tileH;
+        const bool blended = atlas.TileHasPartialAlpha(tile.x, tile.y);
+        auto& destination = blended ? transparentIndices : cutoutIndices;
+        const glm::vec3 center(lx, ly, lz);
+        for (size_t i = 0; i < blockData->customModelVertices.size(); i += 3) {
+            const uint32_t baseIndex = static_cast<uint32_t>(vertices.size() / 10);
+            glm::vec3 faceCenter(0.0f);
+            for (size_t corner = 0; corner < 3; ++corner) {
+                const BlockModelVertex& vertex = blockData->customModelVertices[i + corner];
+                glm::vec3 local = vertex.position;
+                const float height = blockData->layers.Height(cell.layers);
+                local.y = (local.y + 0.5f) * height - 0.5f;
+                const glm::vec3 position = center + local;
+                const glm::vec3 normal = glm::normalize(glm::vec3(vertex.normal.x,
+                                                                  vertex.normal.y / height,
+                                                                  vertex.normal.z));
+                const float u = tileU + std::clamp(vertex.uv.x, 0.0f, 1.0f) * tileW;
+                const float v = tileV + std::clamp(vertex.uv.y, 0.0f, 1.0f) * tileH;
+                vertices.insert(vertices.end(), {position.x, position.y, position.z,
+                    u, v, tileU, tileV, normal.x, normal.y, normal.z});
+                faceCenter += position;
+            }
+            destination.insert(destination.end(), {baseIndex, baseIndex + 1, baseIndex + 2});
+            if (blended) {
+                faceCenter = faceCenter / 3.0f + glm::vec3(chunkOrigin);
+                const BlockModelVertex& first = blockData->customModelVertices[i];
+                transparentFaces_.push_back({faceCenter, first.normal});
+            }
+        }
+    }
+
+    for (int lx = 0; lx < kSize; ++lx)
+    for (int ly = 0; ly < kSize; ++ly)
+    for (int lz = 0; lz < kSize; ++lz) {
+        const CellData& cell = blocks_[lx][ly][lz];
+        if (!cell.exists) continue;
+        const BlockData* blockData = registry.Get(cell.blockID);
+        if (!blockData || !blockData->layers.enabled ||
+            (blockData->model != BlockModel::Cube &&
+             (blockData->model != BlockModel::Custom || !blockData->customModelVertices.empty()))) continue;
+
+        const uint8_t layerCount = cell.layers == 0
+            ? blockData->layers.defaultLayers
+            : std::clamp(cell.layers, blockData->layers.minLayers, blockData->layers.maxLayers);
+        const float height = blockData->layers.Height(layerCount);
+        if (height >= 1.0f) continue;
+        const glm::vec3 center(lx, ly, lz);
+        for (int f = 0; f < 6; ++f) {
+            const FaceInfo& fi = kFaceInfo[f];
+            glm::ivec3 offset(0);
+            offset[fi.normalAxis] = fi.normalDir;
+            const auto neighbor = neighborAt(glm::ivec3(lx, ly, lz) + offset);
+            float lower = 0.0f;
+            if (neighbor && blocksFace(*blockData, *neighbor)) {
+                const BlockData* other = registry.Get(neighbor->blockID);
+                const float otherHeight = other ? heightOf(*other, neighbor->layers) : 1.0f;
+                if (f == 5 && otherHeight >= 1.0f) continue;
+                if (f != 4 && f != 5) lower = otherHeight;
+            }
+            if (lower >= height) continue;
+
+            const uint8_t rot = cell.rotation;
+            const int srcFace = rot < 6 ? kFaceRemap[rot][f] : f;
+            const FaceTile& tile = blockData->faceTiles[static_cast<size_t>(srcFace)];
+            const float tileU = tile.x * tileW;
+            const float tileV = tile.y * tileH;
+            const float lowU = center[fi.uAxis] - 0.5f;
+            const float highU = center[fi.uAxis] + 0.5f;
+            const float lowV = center[fi.vAxis] - 0.5f + (fi.vAxis == 1 ? lower : 0.0f);
+            const float highV = center[fi.vAxis] - 0.5f + (fi.vAxis == 1 ? height : 1.0f);
+            const float facePos = center[fi.normalAxis] +
+                (f == 4 ? height - 0.5f : fi.normalDir * 0.5f);
+            const uint32_t base = static_cast<uint32_t>(vertices.size() / 10);
+            for (int vi = 0; vi < 4; ++vi) {
+                const bool hiU = fi.flipU ? (vi == 0 || vi == 3) : (vi == 1 || vi == 2);
+                const bool hiV = fi.flipV ? (vi == 0 || vi == 1) : (vi == 2 || vi == 3);
+                glm::vec3 p{};
+                p[fi.normalAxis] = facePos;
+                p[fi.uAxis] = hiU ? highU : lowU;
+                p[fi.vAxis] = hiV ? highV : lowV;
+                glm::vec3 normal(0.0f);
+                normal[fi.normalAxis] = static_cast<float>(fi.normalDir);
+                const float uvU = tileU + ((vi == 1 || vi == 2) ? tileW : 0.0f);
+                const float uvV = fi.vAxis == 1
+                    ? tileV + (1.0f - (hiV ? height : lower)) * tileH
+                    : tileV + ((vi == 0 || vi == 1) ? tileH : 0.0f);
+                vertices.insert(vertices.end(), {p.x, p.y, p.z, uvU, uvV, tileU, tileV,
+                                                  normal.x, normal.y, normal.z});
+            }
+            const bool blended = atlas.TileHasPartialAlpha(tile.x, tile.y);
+            auto& destination = blended ? transparentIndices :
+                                (seeThrough(*blockData) ? cutoutIndices : indices);
+            destination.insert(destination.end(), {base, base + 1, base + 2, base + 2, base + 3, base});
+            if (blended) {
+                glm::vec3 faceCenter = center;
+                faceCenter[fi.normalAxis] = facePos;
+                faceCenter[fi.vAxis] = (lowV + highV) * 0.5f;
+                glm::vec3 normal(0.0f);
+                normal[fi.normalAxis] = static_cast<float>(fi.normalDir);
+                transparentFaces_.push_back({faceCenter + glm::vec3(chunkOrigin), normal});
+            }
+        }
+    }
+
+    for (int lx = 0; lx < kSize; ++lx)
+    for (int ly = 0; ly < kSize; ++ly)
+    for (int lz = 0; lz < kSize; ++lz) {
+        const CellData& cell = blocks_[lx][ly][lz];
+        if (!cell.exists) continue;
+        const BlockData* blockData = registry.Get(cell.blockID);
+        if (!blockData || blockData->model == BlockModel::Cube ||
+            blockData->model == BlockModel::Custom) continue;
+
+        const glm::vec3 center(lx, ly, lz);
+        const float u0 = static_cast<float>(blockData->faceTiles[4].x) * tileW;
+        const float v0 = static_cast<float>(blockData->faceTiles[4].y) * tileH;
+        const float u1 = u0 + tileW;
+        const float v1 = v0 + tileH;
+        const bool blended = atlas.TileHasPartialAlpha(blockData->faceTiles[4].x, blockData->faceTiles[4].y);
+        const float height = blockData->layers.Height(cell.layers);
+        const float top = height - 0.5f;
+
+        if (blockData->model == BlockModel::HashPlane) {
+            appendQuad(center + glm::vec3(-0.45f, -0.5f, -0.45f),
+                       center + glm::vec3(-0.45f, -0.5f,  0.45f),
+                       center + glm::vec3(-0.45f,  top,  0.45f),
+                       center + glm::vec3(-0.45f,  top, -0.45f),
+                       u0, v0, u1, v1, blended, height);
+            appendQuad(center + glm::vec3(-0.45f, -0.5f, -0.45f),
+                       center + glm::vec3( 0.45f, -0.5f, -0.45f),
+                       center + glm::vec3( 0.45f,  top, -0.45f),
+                       center + glm::vec3(-0.45f,  top, -0.45f),
+                       u0, v0, u1, v1, blended, height);
+        } else if (blockData->model == BlockModel::Billboard) {
+            appendBillboard(center + glm::vec3(0, (height - 1.0f) * 0.5f, 0),
+                            u0, v0, u1, v1, blended, height);
+        } else {
+            appendQuad(center + glm::vec3(-0.45f, -0.5f, -0.45f),
+                       center + glm::vec3( 0.45f, -0.5f,  0.45f),
+                       center + glm::vec3( 0.45f,  top,  0.45f),
+                       center + glm::vec3(-0.45f,  top, -0.45f),
+                       u0, v0, u1, v1, blended, height);
+            appendQuad(center + glm::vec3( 0.45f, -0.5f, -0.45f),
+                       center + glm::vec3(-0.45f, -0.5f,  0.45f),
+                       center + glm::vec3(-0.45f,  top,  0.45f),
+                       center + glm::vec3( 0.45f,  top, -0.45f),
+                       u0, v0, u1, v1, blended, height);
+        }
+    }
+
+    opaqueIndexCount_ = static_cast<int>(indices.size());
+    cutoutIndexCount_ = static_cast<int>(cutoutIndices.size());
+    indices.insert(indices.end(), cutoutIndices.begin(), cutoutIndices.end());
+    indices.insert(indices.end(), transparentIndices.begin(), transparentIndices.end());
     if (!EnsureGPUResources()) return false;
 
     cglBindVertexArray(vao_);
@@ -302,16 +577,33 @@ bool Chunk::RebuildMesh(glm::ivec3 chunkOrigin, const AtlasTexture& atlas, const
     return true;
 }
 
-void Chunk::Draw() const {
-    if (vao_ == 0 || indexCount_ == 0) return;
+void Chunk::DrawOpaque() const {
+    if (vao_ == 0 || opaqueIndexCount_ == 0) return;
     cglBindVertexArray(vao_);
-    glDrawElements(GL_TRIANGLES, indexCount_, GL_UNSIGNED_INT, reinterpret_cast<void*>(0));
+    glDrawElements(GL_TRIANGLES, opaqueIndexCount_, GL_UNSIGNED_INT, reinterpret_cast<void*>(0));
+}
+
+void Chunk::DrawCutout() const {
+    if (vao_ == 0 || cutoutIndexCount_ == 0) return;
+    cglBindVertexArray(vao_);
+    glDrawElements(GL_TRIANGLES, cutoutIndexCount_, GL_UNSIGNED_INT,
+                   reinterpret_cast<void*>(static_cast<size_t>(opaqueIndexCount_) * sizeof(uint32_t)));
+}
+
+void Chunk::QueueTransparentFaces(TransparentRenderQueue& queue, Shader& shader, glm::ivec3 origin) const {
+    if (vao_ == 0) return;
+    for (size_t face = 0; face < transparentFaces_.size(); ++face)
+        queue.Add(transparentFaces_[face].center, transparentFaces_[face].normal, origin, vao_,
+                  static_cast<size_t>(opaqueIndexCount_ + cutoutIndexCount_) + face * 6, shader);
 }
 
 void Chunk::DrawShadow() const {
-    Draw();
+    DrawOpaque();
+    DrawCutout();
 }
 
 void Chunk::DrawWireframe() const {
-    Draw();
+    if (vao_ == 0 || indexCount_ == 0) return;
+    cglBindVertexArray(vao_);
+    glDrawElements(GL_TRIANGLES, indexCount_, GL_UNSIGNED_INT, reinterpret_cast<void*>(0));
 }

@@ -3,44 +3,25 @@ This is the list of things to complete before survival mode
 
 - New blocks
 	- Water
-		- Fluids
-			- Source fluid blocks
-			- Fluid-Fluid interactions
-				- Define in `./assets/data/fluids.data`
-			- Fluid settings
-				- Define in `./assets/data/fluids.data`
-			- Fluid rendering
-				- mimic MC-style of fluid rendering
 		- Swimmming
-			- Wading animation
-			- Swimming animation
-		- Water generates based on elevation
+			- Wading animation (need to add)
+			- Swimming animation (need to add)
+		- Water generates based on elevation (need to verify)
 			- Low elevation and medium temperature
-	- Wood
-		- Saplings
-			- Tree/crop growth
-			- X plane model
-			- \# plane model
-		- Leaves
-			- Decay
-				- Leaf blocks decay into nothing if there isn't an oak log within 2 blocks of the leaf block.
-				- Add decay for grass blocks as well (grass block -> dirt block if block on top)
 	- Clay
-		- If fire lit above, convert to Fired Clay (Fired Clay can be carved into sculptures with a chisel)
-	- Ice
-		- Block-based friction values
-		- Surface water freezes based on temperature
-	- Glass
-		- Transparency
+		- If fire lit below, convert to Fired Clay (Fired Clay can be carved into sculptures with a chisel)
 	- Torches
 		- Block models
 		- Block-based emission
 			- Material textures
 				- Emission
-				- Gloss
-				- Alpha/Transparency
+				- Metallic
+				- Roughness
+			- Dynamic Lighting
+				- Colored lighting
+				- Moving lights
 	- Oak Stairs
-		- Custom block colliders (ramp collider specifically)
+		- Custom block colliders (ramp collider for the stairs specifically)
 - Simple In-game Debug CLI
 	- open debug cli with `open_cli` keybind (default is `/`)
 	- `set <block/fluid ID> (x,y,z)`

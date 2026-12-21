@@ -62,6 +62,9 @@ private:
     bool initialized_ = false;
     bool hasHeldBlock_ = false;
     uint32_t heldBlockID_ = 0;
+    const BlockData* heldBlockData_ = nullptr;
+    const FluidData* heldFluidData_ = nullptr;
+    const AtlasTexture* heldAtlas_ = nullptr;
 
     float swingT_ = 1.0f;
     float pointT_ = 1.0f;

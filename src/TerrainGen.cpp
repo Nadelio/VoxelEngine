@@ -13,6 +13,18 @@
 #include "StructureFile.hpp"
 
 namespace {
+    uint8_t GeneratedLayers(const BlockRegistry& registry, uint32_t id, int x, int y, int z, int64_t seed) {
+        const BlockData* block = registry.Get(id);
+        if (!block || !block->layers.enabled) return 0;
+        uint32_t h = static_cast<uint32_t>(x) * 1619u + static_cast<uint32_t>(y) * 31337u +
+                     static_cast<uint32_t>(z) * 6971u + static_cast<uint32_t>(seed) * 1013u;
+        h ^= h >> 13;
+        h *= 0xbf58476du;
+        h ^= h >> 31;
+        return static_cast<uint8_t>(block->layers.generationMin +
+            h % (block->layers.generationMax - block->layers.generationMin + 1u));
+    }
+
     float hash2(int x, int z, int channel) {
         uint32_t h = static_cast<uint32_t>(x * 1619 + z * 31337 + channel * 6971);
         h ^= h >> 13;
@@ -238,7 +250,7 @@ uint32_t TerrainGen::SelectBlock(const BlockRegistry& registry,
     return topIndividual ? topIndividual->blockID : fallbackID;
 }
 
-void TerrainGen::PlaceStructures(Grid& grid, const BlockRegistry& /*registry*/, const BiomeRegistry* biomes, const Params& p) {
+void TerrainGen::PlaceStructures(Grid& grid, const BlockRegistry& registry, const BiomeRegistry* biomes, const Params& p) {
     if (p.structuresDir.empty()) return;
 
     auto defs = StructureFile::ScanDefs(p.structuresDir);
@@ -356,7 +368,8 @@ void TerrainGen::PlaceStructures(Grid& grid, const BlockRegistry& /*registry*/, 
                 for (const auto& [localPos, blockID] : sd->blocks) {
                     const glm::ivec3 off      = rotateY(localPos - sd->header.origin, rotation);
                     const glm::ivec3 worldPos = { x + off.x, surfaceY + off.y, z + off.z };
-                    grid.AddBlock(worldPos.x, worldPos.y, worldPos.z, blockID);
+                    grid.AddBlock(worldPos.x, worldPos.y, worldPos.z, blockID, 0,
+                                  GeneratedLayers(registry, blockID, worldPos.x, worldPos.y, worldPos.z, p.seed));
                 }
                 ++instanceCount;
             }
@@ -374,7 +387,8 @@ void TerrainGen::Generate(Grid& grid, const BlockRegistry& registry, const Biome
             for (int ly = 0; ly < layer.thickness; ++ly) {
                 for (int z = -halfD; z < halfD; ++z) {
                     for (int x = -halfW; x < halfW; ++x) {
-                        grid.AddBlockBulk(x, baseY + ly, z, layer.blockID);
+                        grid.AddBlockBulk(x, baseY + ly, z, layer.blockID, 0,
+                                          GeneratedLayers(registry, layer.blockID, x, baseY + ly, z, p.seed));
                     }
                 }
             }
@@ -407,7 +421,21 @@ void TerrainGen::Generate(Grid& grid, const BlockRegistry& registry, const Biome
             for (int y = minY; y <= surfaceY; ++y) {
                 const int      depth   = surfaceY - y;
                 const uint32_t blockID = SelectBlock(registry, x, y, z, depth, biome, 2u /* stone */, static_cast<int>(p.seed));
-                grid.AddBlockBulk(x, y, z, blockID);
+                uint8_t layers = 0;
+                uint32_t placedBlockID = blockID;
+                if (biome == "tundra") {
+                    if (depth == 0) {
+                        if (const BlockData* snow = registry.GetByName("SNOW")) {
+                            placedBlockID = snow->blockID;
+                        }
+                    } else if (depth == 1) {
+                        if (const BlockData* ice = registry.GetByName("ICE")) {
+                            placedBlockID = ice->blockID;
+                        }
+                    }
+                }
+                layers = GeneratedLayers(registry, placedBlockID, x, y, z, p.seed);
+                grid.AddBlockBulk(x, y, z, placedBlockID, 0, layers);
             }
         }
     }
@@ -416,7 +444,8 @@ void TerrainGen::Generate(Grid& grid, const BlockRegistry& registry, const Biome
     PlaceStructures(grid, registry, biomes, p);
 }
 
-void TerrainGen::GenerateFluids(FluidGrid& fluidGrid, const Grid& blockGrid,
+void TerrainGen::GenerateFluids(FluidGrid& fluidGrid, Grid& blockGrid,
+                                 const BlockRegistry& blockRegistry,
                                  const FluidRegistry& fluidRegistry, const BiomeRegistry* biomes,
                                  const Params& p) {
     if (fluidRegistry.Fluids().empty()) return;
@@ -453,6 +482,11 @@ void TerrainGen::GenerateFluids(FluidGrid& fluidGrid, const Grid& blockGrid,
                         if (!fd.AllowsDepth(depth)) continue;
                         if (blockGrid.HasBlockAt({x, y, z}) || fluidGrid.HasFluid(x, y, z))
                             continue;
+                        if (fd.name == "WATER" && temp <= -0.5f && y == surfaceY + 1) {
+                            const BlockData* ice = blockRegistry.GetByName("ICE");
+                            if (ice) blockGrid.AddBlockBulk(x, y, z, ice->blockID);
+                            continue;
+                        }
                         const bool isSource = (depth == fd.depthMin);
                         fluidGrid.SetFluidBulk(x, y, z, fid,
                                                isSource

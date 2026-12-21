@@ -2,6 +2,7 @@
 
 #include <array>
 #include <string>
+#include <vector>
 
 #include <SDL3/SDL.h>
 #include <SDL3/SDL_opengl.h>
@@ -23,9 +24,12 @@ public:
 
     // Returns UVs in order: bl, br, tr, tl.
     std::array<float, 8> TileUV32(int tileX, int tileY) const;
+    bool TileHasTransparency(int tileX, int tileY) const;
+    bool TileHasPartialAlpha(int tileX, int tileY) const;
 
 private:
     GLuint texture_ = 0;
     int width_ = 0;
     int height_ = 0;
+    std::vector<unsigned char> tileAlpha_;
 };

@@ -1,6 +1,9 @@
 // c/c++ stdlib
 #include <algorithm>
 #include <cmath>
+#include <cstdio>
+#include <limits>
+#include <optional>
 #include <vector>
 
 // glm
@@ -11,9 +14,9 @@
 #include "Physics.hpp"
 #include "Camera.hpp"
 namespace {
-bool BlockIntersectsAabb(const glm::ivec3& blockPos, const Physics::AABB& aabb) {
+bool BlockIntersectsAabb(const glm::ivec3& blockPos, const Physics::AABB& aabb, float height = 1.0f) {
     const glm::vec3 blockMin = glm::vec3(blockPos) - glm::vec3(0.5f);
-    const glm::vec3 blockMax = glm::vec3(blockPos) + glm::vec3(0.5f);
+    const glm::vec3 blockMax = blockMin + glm::vec3(1.0f, height, 1.0f);
     constexpr float kEps = 0.0001f;
     return (aabb.min.x < blockMax.x - kEps && aabb.max.x > blockMin.x + kEps) &&
            (aabb.min.y < blockMax.y - kEps && aabb.max.y > blockMin.y + kEps) &&
@@ -39,10 +42,72 @@ bool Physics::IntersectsWorld(const AABB& aabb) const {
     const int maxX = static_cast<int>(std::floor(aabb.max.x + 0.5f - 0.0001f));
     const int maxY = static_cast<int>(std::floor(aabb.max.y + 0.5f - 0.0001f));
     const int maxZ = static_cast<int>(std::floor(aabb.max.z + 0.5f - 0.0001f));
-    return grid_.HasAnyBlockInRange({minX, minY, minZ}, {maxX, maxY, maxZ});
+    for (int x = minX; x <= maxX; ++x)
+    for (int y = minY; y <= maxY; ++y)
+    for (int z = minZ; z <= maxZ; ++z) {
+        const glm::ivec3 pos{x, y, z};
+        if (!grid_.HasBlockAt(pos)) continue;
+        const BlockData* block = registry_.Get(grid_.GetBlockID(pos));
+        const float height = block ? block->layers.Height(grid_.GetBlockLayers(pos)) : 1.0f;
+        if (BlockIntersectsAabb(pos, aabb, height)) return true;
+    }
+    return false;
 }
 
-bool Physics::MoveEntityAxis(Entity& entity, int axis, float delta) const {
+bool Physics::TryStepUp(Entity& entity, int axis, float delta, float stepHeight) const {
+    const AABB current = EntityAABB(entity);
+    constexpr float kEps = 0.0001f;
+    const int supportMinX = static_cast<int>(std::ceil(current.min.x - 0.5f + kEps));
+    const int supportMaxX = static_cast<int>(std::floor(current.max.x + 0.5f - kEps));
+    const int supportMinZ = static_cast<int>(std::ceil(current.min.z - 0.5f + kEps));
+    const int supportMaxZ = static_cast<int>(std::floor(current.max.z + 0.5f - kEps));
+    const int supportMinY = static_cast<int>(std::floor(current.min.y - kAxisStep + 0.5f)) - 1;
+    const int supportMaxY = static_cast<int>(std::floor(current.min.y + 0.5f));
+    float supportHeight = -(std::numeric_limits<float>::infinity)();
+    for (int x = supportMinX; x <= supportMaxX; ++x)
+    for (int y = supportMinY; y <= supportMaxY; ++y)
+    for (int z = supportMinZ; z <= supportMaxZ; ++z) {
+        const glm::ivec3 pos{x, y, z};
+        if (!grid_.HasBlockAt(pos)) continue;
+        const BlockData* block = registry_.Get(grid_.GetBlockID(pos));
+        const float height = block ? block->layers.Height(grid_.GetBlockLayers(pos)) : 1.0f;
+        const float top = static_cast<float>(y) - 0.5f + height;
+        if (top <= current.min.y + kEps && top >= current.min.y - kAxisStep - kEps)
+            supportHeight = std::max(supportHeight, top);
+    }
+    if (!std::isfinite(supportHeight)) return false;
+
+    Entity candidate = entity;
+    candidate.position[axis] += delta;
+    const AABB bounds = EntityAABB(candidate);
+    const int minX = static_cast<int>(std::ceil(bounds.min.x - 0.5f + 0.0001f));
+    const int minY = static_cast<int>(std::ceil(bounds.min.y - 0.5f + 0.0001f));
+    const int minZ = static_cast<int>(std::ceil(bounds.min.z - 0.5f + 0.0001f));
+    const int maxX = static_cast<int>(std::floor(bounds.max.x + 0.5f - 0.0001f));
+    const int maxY = static_cast<int>(std::floor(bounds.max.y + 0.5f - 0.0001f));
+    const int maxZ = static_cast<int>(std::floor(bounds.max.z + 0.5f - 0.0001f));
+    float rise = 0.0f;
+    for (int x = minX; x <= maxX; ++x)
+    for (int y = minY; y <= maxY; ++y)
+    for (int z = minZ; z <= maxZ; ++z) {
+        const glm::ivec3 pos{x, y, z};
+        if (!grid_.HasBlockAt(pos)) continue;
+        const BlockData* block = registry_.Get(grid_.GetBlockID(pos));
+        const float height = block ? block->layers.Height(grid_.GetBlockLayers(pos)) : 1.0f;
+        if (BlockIntersectsAabb(pos, bounds, height))
+            rise = std::max(rise, static_cast<float>(y) - 0.5f + height - bounds.min.y);
+    }
+    if (rise <= 0.0f || bounds.min.y + rise - supportHeight > stepHeight + kEps) return false;
+
+    Entity raised = entity;
+    if (MoveEntityAxis(raised, 1, rise)) return false;
+    raised.position[axis] += delta;
+    if (IntersectsWorld(EntityAABB(raised))) return false;
+    entity.position = raised.position;
+    return true;
+}
+
+bool Physics::MoveEntityAxis(Entity& entity, int axis, float delta, float stepHeight) const {
     if (std::fabs(delta) < 0.00001f) {
         return false;
     }
@@ -55,6 +120,8 @@ bool Physics::MoveEntityAxis(Entity& entity, int axis, float delta) const {
         Entity candidate = entity;
         candidate.position[axis] += stepDelta;
         if (IntersectsWorld(EntityAABB(candidate))) {
+            if (axis != 1 && stepHeight > 0.0f && TryStepUp(entity, axis, stepDelta, stepHeight))
+                continue;
             collided = true;
             break;
         }
@@ -145,10 +212,32 @@ void Physics::StepEntityEuler(Entity& entity,
         current2D += (step >= diffLen) ? diff : (glm::normalize(diff) * step);
     } else {
         const float speed = glm::length(current2D);
+        float groundFriction = constants.groundFriction;
+        if (entity.onGround) {
+            const float feetY = entity.position.y - entity.eyeFromFeet;
+            const int minX = static_cast<int>(std::floor(entity.position.x - entity.radius + 0.5f));
+            const int maxX = static_cast<int>(std::floor(entity.position.x + entity.radius + 0.5f));
+            const int minZ = static_cast<int>(std::floor(entity.position.z - entity.radius + 0.5f));
+            const int maxZ = static_cast<int>(std::floor(entity.position.z + entity.radius + 0.5f));
+            const int y = static_cast<int>(std::floor(feetY - 0.5f + 0.001f));
+            float friction = 1.0f;
+            bool found = false;
+            for (int iy = y - 1; iy <= y + 1 && !found; ++iy)
+            for (int iz = minZ; iz <= maxZ && !found; ++iz)
+            for (int ix = minX; ix <= maxX && !found; ++ix) {
+                const uint32_t belowID = grid_.GetBlockID({ix, iy, iz});
+                if (belowID == 0) continue;
+                if (const BlockData* below = registry_.Get(belowID)) {
+                    friction = std::clamp(below->friction, 0.0f, 10.0f);
+                    found = true;
+                }
+            }
+            groundFriction *= friction;
+        }
         const float dragRate =
             entity.fluidState == FluidState::SWIMMING || entity.fluidState == FluidState::WADING
                 ? constants.waterDrag
-                : (entity.onGround ? constants.groundFriction : constants.airResistance);
+                : (entity.onGround ? groundFriction : constants.airResistance);
         const float drag  = dragRate * deltaSeconds;
         if (speed <= drag) {
             current2D = glm::vec2(0.0f);
@@ -189,8 +278,10 @@ void Physics::StepEntityEuler(Entity& entity,
         entity.velocity.y -= constants.gravity * deltaSeconds;
     }
 
-    MoveEntityAxis(entity, 0, entity.velocity.x * deltaSeconds);
-    MoveEntityAxis(entity, 2, entity.velocity.z * deltaSeconds);
+    const float stepHeight = entity.onGround && entity.velocity.y <= 0.0f
+        ? constants.stepHeight : 0.0f;
+    MoveEntityAxis(entity, 0, entity.velocity.x * deltaSeconds, stepHeight);
+    MoveEntityAxis(entity, 2, entity.velocity.z * deltaSeconds, stepHeight);
 
     const bool collidedY = MoveEntityAxis(entity, 1, entity.velocity.y * deltaSeconds);
     if (collidedY) {
@@ -254,8 +345,203 @@ void Physics::StepBlockGravity(float deltaSeconds) {
                 continue;
             }
 
+            const uint8_t rotation = grid_.GetBlockRotation(pos);
+            const uint8_t layers = grid_.GetBlockLayers(pos);
             if (grid_.RemoveBlock(pos)) {
-                fallingBlocks_.push_back({below, glm::vec3(pos), blockID});
+                fallingBlocks_.push_back({below, glm::vec3(pos), blockID, rotation, layers});
+            }
+        }
+    }
+}
+
+void Physics::StepBlockUpdates(float deltaSeconds,
+                               const std::function<std::string(glm::ivec3)>& biomeAt) {
+    constexpr size_t kMaxUpdatesPerFrame = 256;
+    const float elapsed = std::max(0.0f, deltaSeconds);
+    blockSimulationTime_ += elapsed;
+    const size_t activeCount = grid_.UpdatingBlocks().size();
+    if (blockUpdateGeneration_ != grid_.UpdatingBlocksGeneration()) {
+        blockUpdateGeneration_ = grid_.UpdatingBlocksGeneration();
+        blockUpdateCredits_ = 0.0;
+        blockUpdateCursor_ = 0;
+        blockUpdatesRemaining_ = 0;
+    }
+    if (activeCount == 0) {
+        blockUpdateCredits_ = 0.0;
+        blockUpdateCursor_ = 0;
+        blockUpdatesRemaining_ = 0;
+        return;
+    }
+    if (blockUpdatesRemaining_ == 0) {
+        blockUpdatesRemaining_ = activeCount;
+        blockUpdateRate_ = activeCount;
+    }
+    blockUpdateCredits_ = std::min<double>(
+        kMaxUpdatesPerFrame, blockUpdateCredits_ +
+            std::max(0.0f, deltaSeconds) * static_cast<double>(blockUpdateRate_));
+    const size_t updates = std::min(blockUpdatesRemaining_, static_cast<size_t>(blockUpdateCredits_));
+    blockUpdateCredits_ -= static_cast<double>(updates);
+    blockUpdatesRemaining_ -= updates;
+    if (blockUpdatesRemaining_ == 0) blockUpdateCredits_ = std::fmod(blockUpdateCredits_, 1.0);
+
+    for (size_t i = 0; i < updates && !grid_.UpdatingBlocks().empty(); ++i) {
+        blockUpdateCursor_ %= grid_.UpdatingBlocks().size();
+        const glm::ivec3 pos = grid_.UpdatingBlocks()[blockUpdateCursor_++];
+        const uint32_t blockID = grid_.GetBlockID(pos);
+        const BlockData* block = registry_.Get(blockID);
+        if (!block) continue;
+
+        if (block->decay.enabled) {
+            bool shouldDecay = false;
+
+            const auto& directions = block->decay.directions;
+            static constexpr glm::ivec3 kOffsets[] = {
+                {0, 0, 1}, {0, 0, -1}, {-1, 0, 0}, {1, 0, 0}, {0, 1, 0}, {0, -1, 0}
+            };
+            const bool directional = std::any_of(directions.begin(), directions.end(),
+                                                  [](bool enabled) { return enabled; });
+            const auto distance = block->decay.distance.value_or(
+                directional ? BlockDecayRule::DistanceRange{1, 1} : BlockDecayRule::DistanceRange{1, 2});
+            const auto offsetPosition = [&](int64_t dx, int64_t dy, int64_t dz) -> std::optional<glm::ivec3> {
+                const int64_t x = static_cast<int64_t>(pos.x) + dx;
+                const int64_t y = static_cast<int64_t>(pos.y) + dy;
+                const int64_t z = static_cast<int64_t>(pos.z) + dz;
+                constexpr int64_t minCoord = (std::numeric_limits<int>::min)();
+                constexpr int64_t maxCoord = (std::numeric_limits<int>::max)();
+                if (x < minCoord || x > maxCoord || y < minCoord || y > maxCoord ||
+                    z < minCoord || z > maxCoord) return std::nullopt;
+                return glm::ivec3(static_cast<int>(x), static_cast<int>(y), static_cast<int>(z));
+            };
+            const auto matchesOffset = [&](int64_t dx, int64_t dy, int64_t dz) {
+                const auto neighbor = offsetPosition(dx, dy, dz);
+                if (!neighbor || !grid_.HasBlockAt(*neighbor)) return false;
+                if (block->decay.requiredBlockName.empty() && block->decay.requiredGroup.empty())
+                    return true;
+                const BlockData* neighborBlock = registry_.Get(grid_.GetBlockID(*neighbor));
+                if (!neighborBlock) return false;
+                if (!block->decay.requiredBlockName.empty())
+                    return neighborBlock->name == block->decay.requiredBlockName;
+                return std::find(neighborBlock->groups.begin(), neighborBlock->groups.end(),
+                                 block->decay.requiredGroup) != neighborBlock->groups.end();
+            };
+            if (directional) {
+                for (size_t face = 0; face < directions.size() && !shouldDecay; ++face) {
+                    if (!directions[face]) continue;
+                    for (int64_t d = std::max(1, distance.min); d <= distance.max; ++d) {
+                        const glm::ivec3& offset = kOffsets[face];
+                        if (matchesOffset(offset.x * d, offset.y * d, offset.z * d)) {
+                            shouldDecay = true;
+                            break;
+                        }
+                    }
+                }
+            } else {
+                bool foundSource = false;
+                const int64_t radius = distance.max;
+                for (int64_t dx = -radius; dx <= radius && !foundSource; ++dx)
+                for (int64_t dy = -radius; dy <= radius && !foundSource; ++dy)
+                for (int64_t dz = -radius; dz <= radius && !foundSource; ++dz) {
+                    const int64_t separation = std::max({std::abs(dx), std::abs(dy), std::abs(dz)});
+                    if (separation == 0 || separation < distance.min) continue;
+                    foundSource = matchesOffset(dx, dy, dz);
+                }
+                shouldDecay = !foundSource;
+            }
+            if (shouldDecay) {
+                for (size_t face = 0; face < block->decay.clearDirections.size(); ++face) {
+                    if (!block->decay.clearDirections[face]) continue;
+                    const glm::ivec3& offset = kOffsets[face];
+                    const auto neighbor = offsetPosition(offset.x, offset.y, offset.z);
+                    if (neighbor && grid_.HasBlockAt(*neighbor)) {
+                        shouldDecay = false;
+                        break;
+                    }
+                }
+            }
+
+            if (grid_.CheckDecayDelay(pos, block->decay.delay, shouldDecay)) {
+                if (block->decay.replacementID && !registry_.Get(*block->decay.replacementID)) {
+                    std::fprintf(stderr, "Invalid decay replacement for block %s.\n", block->name.c_str());
+                    continue;
+                }
+                if (grid_.RemoveBlock(pos)) {
+                    --blockUpdateCursor_;
+                    const BlockData* replacement = block->decay.replacementID
+                        ? registry_.Get(*block->decay.replacementID) : nullptr;
+                    if (block->decay.replacementID &&
+                        !grid_.AddBlock(pos.x, pos.y, pos.z, *block->decay.replacementID, 0,
+                                        replacement ? replacement->layers.RandomPlacedLayers() : 0)) {
+                        std::fprintf(stderr, "Failed to replace decayed block at (%d, %d, %d).\n",
+                                     pos.x, pos.y, pos.z);
+                    }
+                }
+                continue;
+            }
+        }
+
+        const bool eligibleBiome = block->growth.biomes.empty() ||
+            (biomeAt && [&] {
+                const std::string biome = biomeAt(pos);
+                return std::find(block->growth.biomes.begin(), block->growth.biomes.end(), biome) !=
+                       block->growth.biomes.end();
+            }());
+        if (block->growth.enabled && eligibleBiome &&
+            grid_.CheckGrowthInterval(pos, blockSimulationTime_, block->growth.intervalSeconds)) {
+            if (block->layers.enabled && block->growth.replacementName.empty() &&
+                !block->growth.replacementID) {
+                grid_.IncrementBlockLayers(pos, blockID);
+            } else if (block->growth.replacementName == "OAK_TREE") {
+                const BlockData* log = registry_.GetByName("OAK_LOG");
+                const BlockData* leaves = registry_.GetByName("OAK_LEAVES");
+                if (!log || !leaves ||
+                    pos.x < (std::numeric_limits<int>::min)() + 2 ||
+                    pos.x > (std::numeric_limits<int>::max)() - 2 ||
+                    pos.y > (std::numeric_limits<int>::max)() - 6 ||
+                    pos.z < (std::numeric_limits<int>::min)() + 2 ||
+                    pos.z > (std::numeric_limits<int>::max)() - 2) {
+                    std::fprintf(stderr, "Cannot grow OAK_TREE at (%d, %d, %d): missing tree blocks or invalid height.\n",
+                                 pos.x, pos.y, pos.z);
+                    continue;
+                }
+
+                std::vector<std::pair<glm::ivec3, uint32_t>> treeBlocks;
+                treeBlocks.reserve(40);
+                for (int y = 0; y < 4; ++y)
+                    treeBlocks.push_back({pos + glm::ivec3(0, y, 0), log->blockID});
+                const glm::ivec3 crown = pos + glm::ivec3(0, 4, 0);
+                for (int dx = -2; dx <= 2; ++dx)
+                for (int dz = -2; dz <= 2; ++dz)
+                for (int dy = -1; dy <= 1; ++dy) {
+                    if (std::abs(dx) + std::abs(dz) + std::abs(dy) > 4) continue;
+                    const glm::ivec3 leafPos = crown + glm::ivec3(dx, dy, dz);
+                    if (leafPos == pos || (leafPos.y <= pos.y + 3 && leafPos.x == pos.x && leafPos.z == pos.z))
+                        continue;
+                    treeBlocks.push_back({leafPos, leaves->blockID});
+                }
+                treeBlocks.push_back({crown + glm::ivec3(0, 2, 0), leaves->blockID});
+                const bool obstructed = std::any_of(treeBlocks.begin(), treeBlocks.end(),
+                    [&](const auto& entry) {
+                        return entry.first != pos && grid_.HasBlockAt(entry.first);
+                    });
+                if (obstructed) continue;
+                if (!grid_.RemoveBlock(pos)) continue;
+                --blockUpdateCursor_;
+                for (const auto& [treePos, treeID] : treeBlocks) {
+                    if (!grid_.AddBlock(treePos.x, treePos.y, treePos.z, treeID)) {
+                        std::fprintf(stderr, "Failed to place OAK_TREE block at (%d, %d, %d).\n",
+                                     treePos.x, treePos.y, treePos.z);
+                    }
+                }
+            } else if (block->growth.replacementID) {
+                if (grid_.RemoveBlock(pos)) {
+                    --blockUpdateCursor_;
+                    const BlockData* replacement = registry_.Get(*block->growth.replacementID);
+                    if (!grid_.AddBlock(pos.x, pos.y, pos.z, *block->growth.replacementID, 0,
+                                        replacement ? replacement->layers.RandomPlacedLayers() : 0)) {
+                        std::fprintf(stderr, "Failed to grow block %s at (%d, %d, %d).\n",
+                                     block->name.c_str(), pos.x, pos.y, pos.z);
+                    }
+                }
             }
         }
     }
@@ -290,7 +576,8 @@ void Physics::UpdateFallingBlocks(float deltaSeconds) {
             landPos.y += 1;
         }
         if (!grid_.HasBlockAt(landPos)) {
-            grid_.AddBlock(landPos.x, landPos.y, landPos.z, fb.blockID);
+            if (!grid_.AddBlock(landPos.x, landPos.y, landPos.z, fb.blockID, fb.rotation, fb.layers))
+                std::fprintf(stderr, "Failed to land block at (%d, %d, %d).\n", landPos.x, landPos.y, landPos.z);
         }
         fallingBlocks_[i] = std::move(fallingBlocks_.back());
         fallingBlocks_.pop_back();

@@ -1,10 +1,15 @@
 #pragma once
 
 #include <array>
+#include <cstddef>
+#include <cstdint>
+#include <vector>
 
 #include <SDL3/SDL_opengl.h>
 
 #include "AtlasTexture.hpp"
+
+struct BlockData;
 
 enum class CubeFace : int {
     Front = 0,
@@ -32,6 +37,7 @@ public:
 
     bool Initialize();
     void SetFaceTiles(const AtlasTexture& atlas, const FaceTileMap& faceTiles);
+    bool SetBlockModel(const BlockData& block, const AtlasTexture& atlas);
 
     // faceMask: bits 0-5 correspond to CubeFace enum values. A set bit means that face is drawn.
     // Default is 0x3F (all six faces visible).
@@ -40,11 +46,15 @@ public:
 
 private:
     bool LoadMeshGLFunctions();
+    void UploadMesh();
 
     GLuint vao_ = 0;
     GLuint vbo_ = 0;
     GLuint ebo_ = 0;
 
-    std::array<float, 24 * 5> vertices_{};
+    std::vector<float> vertices_;
+    std::vector<std::uint32_t> indices_;
+    std::array<std::size_t, 6> faceIndexOffsets_{};
+    bool cubeGeometry_ = true;
     uint8_t visibleFaces_ = 0x3Fu;
 };

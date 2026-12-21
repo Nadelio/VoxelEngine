@@ -230,13 +230,24 @@ void HandModel::SetBlock(uint32_t blockID, const BlockRegistry& registry, const 
         ClearBlock();
         return;
     }
+    if (hasHeldBlock_ && heldBlockID_ == blockID && heldBlockData_ == block &&
+        heldFluidData_ == nullptr && heldAtlas_ == &atlas) return;
 
-    heldBlockMesh_.SetFaceTiles(atlas, block->faceTiles);
+    if (!heldBlockMesh_.SetBlockModel(*block, atlas)) {
+        std::fprintf(stderr, "HandModel: failed to build held model for block %s.\n", block->name.c_str());
+        ClearBlock();
+        return;
+    }
     heldBlockID_ = blockID;
+    heldBlockData_ = block;
+    heldFluidData_ = nullptr;
+    heldAtlas_ = &atlas;
     hasHeldBlock_ = true;
 }
 
 void HandModel::SetFluid(const FluidData& fd, const AtlasTexture& atlas) {
+    if (hasHeldBlock_ && heldBlockID_ == fd.fluidID && heldFluidData_ == &fd &&
+        heldBlockData_ == nullptr && heldAtlas_ == &atlas) return;
     static bool sLoggedFluid = false;
     if (!sLoggedFluid) {
         std::fprintf(stderr, "[HandDebug] SetFluid called: fluidID=%u atlas=%dx%d initialized=%s\n",
@@ -245,11 +256,17 @@ void HandModel::SetFluid(const FluidData& fd, const AtlasTexture& atlas) {
     }
     heldBlockMesh_.SetFaceTiles(atlas, fd.faceTiles);
     heldBlockID_ = fd.fluidID;
+    heldBlockData_ = nullptr;
+    heldFluidData_ = &fd;
+    heldAtlas_ = &atlas;
     hasHeldBlock_ = true;
 }
 
 void HandModel::ClearBlock() {
     heldBlockID_ = 0;
+    heldBlockData_ = nullptr;
+    heldFluidData_ = nullptr;
+    heldAtlas_ = nullptr;
     hasHeldBlock_ = false;
 }
 

@@ -28,6 +28,17 @@ struct FluidGroupData {
     std::string name;
 };
 
+struct FluidTemperatureRule {
+    bool enabled = false;
+    float temperatureMin = -1.0f;
+    float temperatureMax = -0.5f;
+    float delaySeconds = 120.0f;
+    std::string replacementName;
+    uint32_t replacementID = 0;
+    std::string requireAboveName;
+    bool requireSurface = false;
+};
+
 // All properties of one fluid type loaded from fluids.data.
 struct FluidData {
     uint32_t    fluidID       = 0;
@@ -62,6 +73,7 @@ struct FluidData {
 
     std::vector<std::string> biomes;
     std::vector<std::string> groups;
+    FluidTemperatureRule temperatureTransform{};
 };
 
 // Stores all registered fluid types and groups.

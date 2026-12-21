@@ -12,6 +12,7 @@
 #include <glm/gtc/type_ptr.hpp>
 
 #include "MeshConstants.hpp"
+#include "TransparentRenderQueue.hpp"
 
 namespace {
     PFNGLGENVERTEXARRAYSPROC      fglGenVertexArrays       = nullptr;
@@ -219,6 +220,7 @@ void FluidGrid::Clear() {
         }
     }
     chunks_.clear();
+    freezeCredits_.clear();
 }
 
 void FluidGrid::MarkAllDirty() {
@@ -244,13 +246,16 @@ void FluidGrid::Tick(
     const std::function<bool(glm::ivec3)>&          hasBlockAt,
     const std::function<uint32_t(glm::ivec3)>&      getBlockID,
     const std::function<void(glm::ivec3, uint32_t)>& setBlock,
-    const BlockRegistry& blocks)
+    const BlockRegistry& blocks,
+    const std::function<float(glm::ivec3)>& temperatureAt,
+    double temperatureTickSeconds)
 {
     if (!registry_) return;
 
     std::unordered_map<glm::ivec3, std::pair<uint32_t, uint8_t>, IVec3Hash2> newState;
     std::unordered_set<glm::ivec3, IVec3Hash2> sourceSet;
     std::unordered_set<glm::ivec3, IVec3Hash2> candidates;
+    std::unordered_map<glm::ivec3, uint32_t, IVec3Hash2> freezeReplacements;
     constexpr glm::ivec3 kSideDirs[4] = {{1,0,0},{-1,0,0},{0,0,1},{0,0,-1}};
 
     for (const auto& [chunkPos, chunk] : chunks_) {
@@ -265,11 +270,57 @@ void FluidGrid::Tick(
             candidates.insert(wp);
             candidates.insert(wp + glm::ivec3(0, -1, 0));
             for (const auto& dir : kSideDirs) candidates.insert(wp + dir);
+
+            if (temperatureAt) {
+                const FluidTemperatureRule& rule = fd->temperatureTransform;
+                if (rule.enabled) {
+                    const float temperature = temperatureAt(wp);
+                    bool eligible = temperature >= rule.temperatureMin &&
+                                    temperature <= rule.temperatureMax;
+                    if (eligible && rule.requireSurface) {
+                        const glm::ivec3 above = wp + glm::ivec3(0, 1, 0);
+                        eligible = !hasBlockAt(above) && !HasFluid(above.x, above.y, above.z);
+                    }
+                    if (eligible && !rule.requireAboveName.empty()) {
+                        const glm::ivec3 above = wp + glm::ivec3(0, 1, 0);
+                        const BlockData* aboveBlock = hasBlockAt(above)
+                            ? blocks.Get(getBlockID(above))
+                            : nullptr;
+                        eligible = aboveBlock &&
+                                   aboveBlock->name == rule.requireAboveName;
+                    }
+                    if (!eligible) {
+                        freezeCredits_.erase(wp);
+                    } else {
+                        double& credits = freezeCredits_[wp];
+                        credits += temperatureTickSeconds;
+                        if (credits >= std::max(0.1f, rule.delaySeconds)) {
+                            uint32_t blockID = rule.replacementID;
+                            if (!rule.replacementName.empty()) {
+                                if (const BlockData* ice = blocks.GetByName(rule.replacementName))
+                                    blockID = ice->blockID;
+                            }
+                            if (blocks.Get(blockID))
+                                freezeReplacements.emplace(wp, blockID);
+                            freezeCredits_.erase(wp);
+                        }
+                    }
+                } else {
+                    freezeCredits_.erase(wp);
+                }
+            }
             if (cell.isSource && !hasBlockAt(wp)) {
                 newState[wp] = {cell.fluidID, static_cast<uint8_t>(fd->sourceLevel)};
                 sourceSet.insert(wp);
             }
         }
+    }
+
+    for (const auto& [pos, blockID] : freezeReplacements) {
+        setBlock(pos, blockID);
+        newState.erase(pos);
+        sourceSet.erase(pos);
+        freezeCredits_.erase(pos);
     }
 
     const auto canSpreadSideways = [&](glm::ivec3 pos, uint32_t fluidID) {
@@ -651,8 +702,7 @@ void FluidGrid::RebuildChunkMesh(glm::ivec3 chunkPos, FluidChunk& chunk, const A
         }
     }
 
-    chunk.faceCenters.clear();
-    chunk.sortedIndices.clear();
+    chunk.faces.clear();
     if (verts.empty()) {
         chunk.indexCount = 0;
         return;
@@ -666,7 +716,7 @@ void FluidGrid::RebuildChunkMesh(glm::ivec3 chunkPos, FluidChunk& chunk, const A
             const std::size_t offset = base + vertex * 10;
             center += glm::vec3(verts[offset], verts[offset + 1], verts[offset + 2]);
         }
-        chunk.faceCenters.push_back(center * 0.25f);
+        chunk.faces.push_back({center * 0.25f, glm::vec3(verts[base + 7], verts[base + 8], verts[base + 9])});
     }
 
     fglBindVertexArray(chunk.vao);
@@ -722,7 +772,7 @@ void FluidGrid::RebuildAll(const AtlasTexture& atlas,
     for (auto& [pos, chunk] : chunks_) {
         if (chunk.cellCount == 0) {
             chunk.indexCount = 0;
-            chunk.faceCenters.clear();
+            chunk.faces.clear();
             chunk.dirty = false;
             continue;
         }
@@ -734,7 +784,8 @@ void FluidGrid::RebuildAll(const AtlasTexture& atlas,
 void FluidGrid::Draw(Shader& shader, const AtlasTexture& atlas,
                      const glm::mat4& projection, const glm::mat4& view,
                      const glm::mat4& lightSpaceMatrix,
-                     const std::function<bool(glm::ivec3)>& hasBlockAt)
+                     const std::function<bool(glm::ivec3)>& hasBlockAt,
+                     TransparentRenderQueue* transparentQueue)
 {
     if (!LoadGLFunctions()) return;
 
@@ -744,16 +795,11 @@ void FluidGrid::Draw(Shader& shader, const AtlasTexture& atlas,
                 RebuildChunkMesh(pos, chunk, atlas, hasBlockAt);
             else {
                 chunk.indexCount = 0;
-                chunk.faceCenters.clear();
+                chunk.faces.clear();
             }
             chunk.dirty = false;
         }
     }
-
-    glEnable(GL_BLEND);
-    glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
-    glDepthMask(GL_FALSE);
-    glDisable(GL_CULL_FACE);
 
     shader.Use();
     atlas.Bind(GL_TEXTURE0);
@@ -771,56 +817,14 @@ void FluidGrid::Draw(Shader& shader, const AtlasTexture& atlas,
     const float tileH = static_cast<float>(MeshConstants::kTilePixelSize) / static_cast<float>(atlasH);
     shader.SetVec2("uTileSize", tileW, tileH);
 
-    struct Face {
-        FluidChunk* chunk;
-        uint32_t index;
-        glm::vec3 center;
-        float depth;
-    };
-    std::vector<Face> faces;
+    TransparentRenderQueue localQueue;
+    TransparentRenderQueue& queue = transparentQueue ? *transparentQueue : localQueue;
     for (auto& [pos, chunk] : chunks_) {
         if (chunk.indexCount == 0 || chunk.vao == 0) continue;
-        chunk.sortedIndices.clear();
-        for (uint32_t i = 0; i < chunk.faceCenters.size(); ++i) {
-            const glm::vec3 center = chunk.faceCenters[i];
-            faces.push_back({&chunk, i, center, -(view * glm::vec4(center, 1.0f)).z});
+        for (uint32_t i = 0; i < chunk.faces.size(); ++i) {
+            queue.Add(chunk.faces[i].center, chunk.faces[i].normal, glm::ivec3(0), chunk.vao,
+                      static_cast<size_t>(i) * 6, shader);
         }
     }
-    // Sort globally: sorting chunks alone cannot order overlapping transparent faces.
-    std::sort(faces.begin(), faces.end(), [](const Face& a, const Face& b) {
-        if (a.depth != b.depth) return a.depth > b.depth;
-        if (a.center.x != b.center.x) return a.center.x < b.center.x;
-        if (a.center.y != b.center.y) return a.center.y < b.center.y;
-        if (a.center.z != b.center.z) return a.center.z < b.center.z;
-        return a.index < b.index;
-    });
-
-    struct DrawRun { FluidChunk* chunk; std::size_t offset; GLsizei count; };
-    std::vector<DrawRun> runs;
-    for (const Face& face : faces) {
-        auto& indices = face.chunk->sortedIndices;
-        if (runs.empty() || runs.back().chunk != face.chunk)
-            runs.push_back({face.chunk, indices.size(), 0});
-        const uint32_t base = face.index * 4;
-        indices.insert(indices.end(), {base, base + 1, base + 2, base + 2, base + 3, base});
-        runs.back().count += 6;
-    }
-    for (auto& [pos, chunk] : chunks_) {
-        if (chunk.indexCount == 0 || chunk.vao == 0) continue;
-        fglBindVertexArray(chunk.vao);
-        fglBindBuffer(GL_ELEMENT_ARRAY_BUFFER, chunk.ebo);
-        fglBufferData(GL_ELEMENT_ARRAY_BUFFER,
-                      static_cast<GLsizeiptr>(chunk.sortedIndices.size() * sizeof(uint32_t)),
-                      chunk.sortedIndices.data(), GL_DYNAMIC_DRAW);
-    }
-    for (const DrawRun& run : runs) {
-        fglBindVertexArray(run.chunk->vao);
-        glDrawElements(GL_TRIANGLES, run.count, GL_UNSIGNED_INT,
-                       reinterpret_cast<void*>(run.offset * sizeof(uint32_t)));
-    }
-    fglBindVertexArray(0);
-
-    glEnable(GL_CULL_FACE);
-    glDepthMask(GL_TRUE);
-    glDisable(GL_BLEND);
+    if (!transparentQueue) localQueue.Draw(atlas, projection, view);
 }

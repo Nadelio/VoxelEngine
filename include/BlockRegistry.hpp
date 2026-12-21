@@ -1,9 +1,15 @@
 #pragma once
 
+#include <algorithm>
+#include <array>
 #include <cstdint>
+#include <optional>
+#include <random>
 #include <string>
 #include <unordered_map>
 #include <vector>
+
+#include <glm/glm.hpp>
 
 #include "AtlasTexture.hpp"
 #include "CubeMesh.hpp"
@@ -43,17 +49,103 @@ struct RotateAxes {
     bool any() const { return x || y || z; }
 };
 
+enum class BlockModel {
+    Cube,
+    XPlane,
+    HashPlane,
+    Billboard,
+    Custom
+};
+
+struct BlockModelVertex {
+    glm::vec3 position{};
+    glm::vec3 normal{};
+    glm::vec2 uv{};
+};
+
+struct BlockDecayRule {
+    bool enabled = false;
+    struct DistanceRange {
+        int min = 1;
+        int max = 2;
+    };
+    std::optional<DistanceRange> distance;
+    uint32_t delay = 0;
+    std::string requiredBlockName;
+    std::string requiredGroup;
+    std::string replacementName;
+    std::optional<uint32_t> replacementID;
+    std::array<bool, 6> directions{};
+    std::array<bool, 6> clearDirections{};
+};
+
+struct BlockGrowthRule {
+    bool enabled = false;
+    float intervalSeconds = 30.0f;
+    std::string replacementName;
+    std::optional<uint32_t> replacementID;
+    std::vector<std::string> biomes;
+};
+
+struct BlockTemperatureRule {
+    bool enabled = false;
+    float temperatureMin = -1.0f;
+    float temperatureMax = -0.5f;
+    float delaySeconds = 30.0f;
+    std::string replacementName;
+    uint32_t replacementID = 0;
+};
+
+struct BlockLayerRule {
+    bool enabled = false;
+    uint8_t minLayers = 1;
+    uint8_t maxLayers = 1;
+    uint8_t defaultLayers = 1;
+    uint8_t placedLayers = 1;
+    uint8_t placedMax = 1;
+    uint8_t generationMin = 1;
+    uint8_t generationMax = 1;
+
+    float Height(uint8_t count) const {
+        if (!enabled) return 1.0f;
+        return static_cast<float>(std::clamp(count == 0 ? defaultLayers : count,
+                                             minLayers, maxLayers)) / maxLayers;
+    }
+
+    uint8_t RandomPlacedLayers() const {
+        if (!enabled) return 0;
+        static thread_local std::mt19937 engine(std::random_device{}());
+        return static_cast<uint8_t>(std::uniform_int_distribution<int>(placedLayers, placedMax)(engine));
+    }
+};
+
 struct BlockData {
     uint32_t blockID = 0;
     std::string name;
     FaceTileMap faceTiles{};
     const AtlasTexture* atlas = nullptr;
     bool affectedByGravity = false;
+    BlockModel model = BlockModel::Cube;
+    std::string customModelPath;
+    std::vector<BlockModelVertex> customModelVertices;
+    BlockDecayRule decay{};
+    BlockGrowthRule growth{};
+    BlockTemperatureRule temperatureTransform{};
+    BlockLayerRule layers{};
+    float friction = 1.0f;
+    bool transparent = false;
     std::vector<std::string> groups;
     TerrainInfo terrain{};
     GenTag      genTag = GenTag::Mix;
     bool        hasCustomGenTag = false; // true only when gen_tag was explicitly defined
     RotateAxes  canRotate;
+
+    bool IsSeeThrough(const AtlasTexture& texture) const {
+        if (transparent || (model != BlockModel::Cube && model != BlockModel::Custom)) return true;
+        for (const FaceTile& tile : faceTiles)
+            if (texture.TileHasTransparency(tile.x, tile.y)) return true;
+        return false;
+    }
 };
 
 class BlockRegistry {
@@ -80,12 +172,59 @@ public:
         return &it->second;
     }
 
+    const BlockData* GetByName(const std::string& name) const {
+        for (const auto& [blockID, block] : blocks_) {
+            if (block.name == name) return &block;
+        }
+        return nullptr;
+    }
+
+    uint32_t GetBlockID(const std::string& name) const {
+        const BlockData* block = GetByName(name);
+        return block ? block->blockID : 0;
+    }
+
     const BlockGroupData* GetGroup(const std::string& name) const {
         const auto it = groups_.find(name);
         return it == groups_.end() ? nullptr : &it->second;
     }
 
     const std::unordered_map<uint32_t, BlockData>& Blocks() const { return blocks_; }
+    uint32_t AbsoluteIDCount() const {
+        uint32_t count = 0;
+        for (const auto& [blockID, block] : blocks_) {
+            (void)block;
+            count = std::max(count, blockID + 1u);
+        }
+        return count;
+    }
+
+    bool ResolveReferences() {
+        for (auto& [blockID, block] : blocks_) {
+            if (!block.decay.requiredBlockName.empty() && !GetByName(block.decay.requiredBlockName))
+                return false;
+            if (!block.decay.requiredGroup.empty() && !GetGroup(block.decay.requiredGroup))
+                return false;
+            if (!block.decay.replacementName.empty()) {
+                const BlockData* replacement = GetByName(block.decay.replacementName);
+                if (!replacement) return false;
+                block.decay.replacementID = replacement->blockID;
+            } else if (block.decay.replacementID && !Get(*block.decay.replacementID)) {
+                return false;
+            }
+            if (!block.growth.replacementName.empty()) {
+                if (block.growth.replacementName != "OAK_TREE") {
+                    const BlockData* replacement = GetByName(block.growth.replacementName);
+                    if (!replacement) return false;
+                    block.growth.replacementID = replacement->blockID;
+                }
+            } else if (block.growth.replacementID && !Get(*block.growth.replacementID)) {
+                return false;
+            }
+            (void)blockID;
+        }
+        return true;
+    }
 
 private:
     std::unordered_map<uint32_t, BlockData> blocks_;

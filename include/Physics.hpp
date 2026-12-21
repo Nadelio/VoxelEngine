@@ -1,6 +1,8 @@
 #pragma once
 
 #include <cstdint>
+#include <functional>
+#include <string>
 #include <vector>
 
 #include <glm/glm.hpp>
@@ -65,6 +67,8 @@ public:
         glm::ivec3 gridTarget;  // integer grid cell currently being targeted
         glm::vec3  pos;         // continuous visual position (center of block)
         uint32_t   blockID;
+        uint8_t    rotation;
+        uint8_t    layers;
     };
 
     Physics(Grid& grid, const BlockRegistry& registry) : grid_(grid), registry_(registry) {}
@@ -85,6 +89,9 @@ public:
     const PhysicsConstants& GetConstants() const { return constants_; }
 
     void StepBlockGravity(float deltaSeconds);
+    // Applies data-driven block decay and growth rules.
+    void StepBlockUpdates(float deltaSeconds,
+                          const std::function<std::string(glm::ivec3)>& biomeAt = {});
 
     // Smoothly advance all in-flight falling blocks and land them when they arrive.
     void UpdateFallingBlocks(float deltaSeconds);
@@ -103,13 +110,20 @@ public:
 private:
     AABB EntityAABB(const Entity& entity) const;
     bool IntersectsWorld(const AABB& aabb) const;
-    bool MoveEntityAxis(Entity& entity, int axis, float delta) const;
+    bool MoveEntityAxis(Entity& entity, int axis, float delta, float stepHeight = 0.0f) const;
+    bool TryStepUp(Entity& entity, int axis, float delta, float stepHeight) const;
     bool CanFitPosture(const Entity& entity, float newHeight, float newEyeFromFeet) const;
 
     Grid& grid_;
-    [[maybe_unused]] const BlockRegistry& registry_;
+    const BlockRegistry& registry_;
 
     float blockGravityAccumulator_ = 0.0f;
+    double blockSimulationTime_ = 0.0;
+    double blockUpdateCredits_ = 0.0;
+    size_t blockUpdateCursor_ = 0;
+    size_t blockUpdatesRemaining_ = 0;
+    size_t blockUpdateRate_ = 0;
+    uint64_t blockUpdateGeneration_ = 0;
     std::vector<FallingBlock> fallingBlocks_;
     PhysicsConstants constants_;
 
