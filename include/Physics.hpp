@@ -19,6 +19,7 @@ public:
     };
 
     enum class PostureState { STANDING, CROUCHING, CRAWLING };
+    enum class FluidState { NONE, WADING, SWIMMING };
 
     struct Entity {
         glm::vec3 position{0.0f};
@@ -32,6 +33,7 @@ public:
 
         PostureState posture   = PostureState::STANDING;
         bool crawlActive = false;
+        FluidState fluidState = FluidState::NONE;
 
         void teleportTo(const glm::vec3& newPosition) {
             position = newPosition;
@@ -44,6 +46,15 @@ public:
                 case PostureState::STANDING: return "STANDING";
                 case PostureState::CROUCHING: return "CROUCHED";
                 case PostureState::CRAWLING: return "CRAWLING";
+                default: return "UNKNOWN";
+            }
+        }
+
+        const char* getFluidState() {
+            switch(fluidState) {
+                case FluidState::NONE: return "NONE";
+                case FluidState::WADING: return "WADING";
+                case FluidState::SWIMMING: return "SWIMMING";
                 default: return "UNKNOWN";
             }
         }

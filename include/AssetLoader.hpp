@@ -269,11 +269,25 @@ inline bool LoadFluids(const std::string& path, const AtlasTexture* atlas, Fluid
 			if (const auto* v = gr.Get("temp"); v && v->IsFloatRange()) {
 				fd.tempMin = static_cast<float>(v->AsFloatRange().lo);
 				fd.tempMax = static_cast<float>(v->AsFloatRange().hi);
+				fd.hasTempRule = true;
 				fd.hasGenRules = true;
 			}
 			if (const auto* v = gr.Get("elevation"); v && v->IsIntRange()) {
 				fd.elevMin = static_cast<int>(v->AsIntRange().lo);
 				fd.elevMax = static_cast<int>(v->AsIntRange().hi);
+				fd.hasElevRule = true;
+				fd.hasGenRules = true;
+			}
+			if (const auto* v = gr.Get("depth"); v && v->IsIntRange()) {
+				fd.depthMin = static_cast<int>(v->AsIntRange().lo);
+				fd.depthMax = static_cast<int>(v->AsIntRange().hi);
+				fd.hasDepthRule = true;
+				fd.hasGenRules = true;
+			}
+			if (const auto* v = gr.Get("biome"); v && v->IsArray()) {
+				for (const auto& elem : v->AsArray().elements) {
+					if (elem && elem->IsTag()) fd.biomes.push_back(elem->AsTag().name);
+				}
 				fd.hasGenRules = true;
 			}
 		}

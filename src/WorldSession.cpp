@@ -143,6 +143,31 @@ void WorldSession::RenderShadowPass(const AppContext& ctx, const glm::mat4& ligh
 	glViewport(0, 0, winW, winH);
 }
 
+void WorldSession::UpdateFluidState(AppContext& ctx, bool sprinting) {
+	ctx.player->fluidState = Physics::FluidState::NONE;
+	if (!ctx.fluidGrid) return;
+
+	const float feetY = ctx.player->position.y - ctx.player->eyeFromFeet;
+	const glm::vec3 fullMin{
+		ctx.player->position.x - ctx.player->radius,
+		feetY,
+		ctx.player->position.z - ctx.player->radius};
+	const glm::vec3 fullMax{
+		ctx.player->position.x + ctx.player->radius,
+		ctx.player->position.y + (ctx.player->height - ctx.player->eyeFromFeet),
+		ctx.player->position.z + ctx.player->radius};
+	if (!ctx.fluidGrid->HasFluidInAABB(fullMin, fullMax)) return;
+
+	const float shoulderY = feetY + ctx.player->height * 0.72f;
+	const glm::vec3 shoulderMin{fullMin.x, shoulderY - 0.15f, fullMin.z};
+	const glm::vec3 shoulderMax{fullMax.x, shoulderY + 0.15f, fullMax.z};
+	const bool swimming = sprinting &&
+		ctx.fluidGrid->HasFluidInAABB(shoulderMin, shoulderMax);
+	ctx.player->fluidState = swimming
+		? Physics::FluidState::SWIMMING
+		: Physics::FluidState::WADING;
+}
+
 void WorldSession::Enter(AppContext& ctx, const WorldFile::Header& header, const std::string& savePath) {
 	ctx.currentSeed        = header.seed;
 	ctx.currentWorldHeader = header;
@@ -197,9 +222,17 @@ void WorldSession::Enter(AppContext& ctx, const WorldFile::Header& header, const
 		};
 		if (!fluidShader_.LoadFromFiles(resolveAsset("assets/shaders/fluid.vert"),
 		                                resolveAsset("assets/shaders/fluid.frag"))) {
-			std::fprintf(stderr, "Warning: fluid shader load failed.\n");
+			std::fprintf(stderr, "Error: fluid shader load failed — fluids will not be rendered.\n");
+		} else {
+			std::fprintf(stderr, "[FluidDebug] Fluid shader loaded OK (program=%u).\n", fluidShader_.Program());
 		}
+	} else {
+		std::fprintf(stderr, "[FluidDebug] Fluid shader already loaded (program=%u).\n", fluidShader_.Program());
 	}
+	if (ctx.fluidRegistry) {
+		std::fprintf(stderr, "[FluidDebug] Fluids in registry: %zu\n", ctx.fluidRegistry->Fluids().size());
+	}
+	fluidTickAccum_ = 0.0;
 	(void)EnsureShadowResources();
 
 	{
@@ -311,6 +344,15 @@ void WorldSession::ProcessEvent(const SDL_Event& event, AppContext& ctx) {
 			} else {
 				std::fprintf(stderr, "Warning: hot-reload failed for '%s'\n", ctx.blocksDataPath.c_str());
 			}
+			// Hot-reload fluids
+			ctx.fluidRegistry->Clear();
+			if(LoadFluids(ctx.fluidsDataPath, ctx.blockAtlas, *ctx.fluidRegistry)) {
+				ctx.fluidGrid->SetRegistry(ctx.fluidRegistry);
+				ctx.fluidGrid->MarkAllDirty();
+				std::fprintf(stderr, "Hot-reloaded fluids.data\n");
+			} else {
+				std::fprintf(stderr, "Warning: hot-reload failed for '%s'\n", ctx.fluidsDataPath.c_str());
+			}
 			// Hot-reload keybinds
 			Keybinds reloadedKeybinds;
 			if(LoadKeybinds(ctx.keybindsDataPath, reloadedKeybinds)) {
@@ -336,7 +378,7 @@ void WorldSession::ProcessEvent(const SDL_Event& event, AppContext& ctx) {
 				ctx.currentWorldHeader.playerPos    = ctx.player->position;
 				ctx.currentWorldHeader.hasPlayerPos = true;
 				std::filesystem::create_directories(ctx.worldsDir);
-				if(WorldFile::Save(ctx.worldSavePath, ctx.currentWorldHeader, *ctx.grid)) {
+				if(WorldFile::Save(ctx.worldSavePath, ctx.currentWorldHeader, *ctx.grid, *ctx.fluidGrid)) {
 					std::fprintf(stderr, "World saved to: %s\n", ctx.worldSavePath.c_str());
 				} else {
 					std::fprintf(stderr, "Warning: world save failed for '%s'\n", ctx.worldSavePath.c_str());
@@ -356,7 +398,7 @@ void WorldSession::ProcessEvent(const SDL_Event& event, AppContext& ctx) {
 				}
 			} else {
 				WorldFile::Header wfh;
-				if(WorldFile::Load(ctx.worldSavePath, wfh, *ctx.grid)) {
+				if(WorldFile::Load(ctx.worldSavePath, wfh, *ctx.grid, *ctx.fluidGrid)) {
 					ctx.currentWorldHeader = wfh;
 					ctx.grid->RebuildVisibility();
 					std::fprintf(stderr, "World loaded from: %s (seed %lld)\n", ctx.worldSavePath.c_str(), (long long)wfh.seed);
@@ -405,6 +447,7 @@ void WorldSession::ProcessEvent(const SDL_Event& event, AppContext& ctx) {
 			if(event.button.button == SDL_BUTTON_LEFT) {
 				if(hit.hit) {
 					ctx.grid->RemoveBlock(hit.blockPos);
+					if (ctx.fluidGrid) ctx.fluidGrid->MarkAllDirty();
 					handModel_.TriggerSwing();
 				}
 			} else if(event.button.button == SDL_BUTTON_MIDDLE) {
@@ -442,6 +485,7 @@ void WorldSession::ProcessEvent(const SDL_Event& event, AppContext& ctx) {
 									}
 								}
 								ctx.grid->AddBlock(placePos.x, placePos.y, placePos.z, selectedBlockID, rotation);
+								if (ctx.fluidGrid) ctx.fluidGrid->MarkAllDirty();
 							}
 							handModel_.TriggerSwing();
 							}
@@ -506,7 +550,14 @@ bool WorldSession::Frame(double dt, int displayedFps, int winW, int winH, AppCon
 			}
 		}
 
-		const float speedMultiplier = (isSprinting_ && !crouchHeld) ? ctx.physicsConstants->sprintMultiplier : 1.0f;
+		UpdateFluidState(ctx, isSprinting_);
+
+		float speedMultiplier = (isSprinting_ && !crouchHeld) ? ctx.physicsConstants->sprintMultiplier : 1.0f;
+		if (ctx.player->fluidState == Physics::FluidState::WADING) {
+			speedMultiplier = ctx.physicsConstants->wadingSpeedMultiplier;
+		} else if (ctx.player->fluidState == Physics::FluidState::SWIMMING) {
+			speedMultiplier = ctx.physicsConstants->swimmingSpeedMultiplier;
+		}
 		const glm::vec3 desiredHV = moveDir * ctx.physicsConstants->moveSpeed * speedMultiplier;
 
 		if(ctx.isStructureSession && isFlying) {
@@ -535,6 +586,7 @@ bool WorldSession::Frame(double dt, int displayedFps, int winW, int winH, AppCon
 		ctx.physics->StepBlockGravity(static_cast<float>(dt));
 		ctx.physics->UpdateFallingBlocks(static_cast<float>(dt));
 		ctx.physics->ForceEntityUpIfInsideBlock(*ctx.player);
+		UpdateFluidState(ctx, isSprinting_);
 
 		if (ctx.fluidGrid && ctx.fluidRegistry && !ctx.fluidRegistry->Fluids().empty()) {
 			fluidTickAccum_ += dt;
@@ -547,7 +599,9 @@ bool WorldSession::Frame(double dt, int displayedFps, int winW, int winH, AppCon
 					[&](glm::ivec3 pos, uint32_t blockID) {
 						ctx.grid->AddBlock(pos.x, pos.y, pos.z, blockID);
 						ctx.fluidGrid->RemoveFluid(pos.x, pos.y, pos.z);
-					}
+						ctx.fluidGrid->MarkAllDirty();
+					},
+					*ctx.blockRegistry
 				);
 			}
 		}
@@ -576,10 +630,17 @@ bool WorldSession::Frame(double dt, int displayedFps, int winW, int winH, AppCon
 	const bool sprinting = isSprinting_;
 	playerModel_.UpdateAnimation(*ctx.player, static_cast<float>(dt), sprinting);
 
-	if (ctx.hotbar->SlotHasBlock(ctx.hotbar->SelectedSlot()))
-		handModel_.SetBlock(ctx.hotbar->CurrentBlockID(), *ctx.blockRegistry, *ctx.blockAtlas);
-	else
+	if (ctx.hotbar->SlotHasBlock(ctx.hotbar->SelectedSlot())) {
+		const uint32_t heldID = ctx.hotbar->CurrentBlockID();
+		const FluidData* heldFluid = ctx.fluidRegistry ? ctx.fluidRegistry->Get(heldID) : nullptr;
+		if (heldFluid) {
+			handModel_.SetFluid(*heldFluid, *ctx.blockAtlas);
+		} else {
+			handModel_.SetBlock(heldID, *ctx.blockRegistry, *ctx.blockAtlas);
+		}
+	} else {
 		handModel_.ClearBlock();
+	}
 
 	// 3D rendering
 	const float aspect       = (winH > 0) ? static_cast<float>(winW) / static_cast<float>(winH) : 1.0f;
@@ -626,38 +687,8 @@ bool WorldSession::Frame(double dt, int displayedFps, int winW, int winH, AppCon
 	ctx.defaultShader->SetFloat("uPointLightRange", 1.0f);
 	ctx.defaultShader->SetFloat("uPointLightIntensity", 0.0f);
 
-	if(!(debugView && debugWireframeOnly)) {
-		ctx.grid->Draw(*ctx.defaultShader, *ctx.blockAtlas, proj, view, lightSpaceMatrix);
-
-		std::vector<Grid::FloatBlock> fallingVisual;
-		for(const Physics::FallingBlock& fb : ctx.physics->GetFallingBlocks()) {
-			fallingVisual.push_back({fb.pos, fb.blockID});
-		}
-		ctx.grid->DrawFloatBlocks(fallingVisual, *ctx.defaultShader, *ctx.blockAtlas, proj, view, lightSpaceMatrix);
-
-		if (ctx.fluidGrid && fluidShader_.Program() != 0) {
-			fluidShader_.Use();
-			fluidShader_.SetVec3("uSunDirection", sunDir.x, sunDir.y, sunDir.z);
-			fluidShader_.SetVec3("uSunColor", 0.95f, 0.93f, 0.90f);
-			fluidShader_.SetVec3("uAmbientColor", 0.36f, 0.39f, 0.44f);
-			fluidShader_.SetVec3("uPointLightPos", 0.0f, 0.0f, 0.0f);
-			fluidShader_.SetVec3("uPointLightColor", 0.0f, 0.0f, 0.0f);
-			fluidShader_.SetFloat("uPointLightRange", 1.0f);
-			fluidShader_.SetFloat("uPointLightIntensity", 0.0f);
-			fluidShader_.SetFloat("uFluidAlpha", 0.82f);
-			fluidShader_.SetInt("uShadowMap", 1);
-			ctx.fluidGrid->Draw(fluidShader_, *ctx.blockAtlas, proj, view, lightSpaceMatrix);
-		}
-	}
-
-	
-	// Draw first-person hand model
-	if (ctx.gameState == GameState::PLAYING && showGameplayUi && !thirdPersonView) {
-		glClear(GL_DEPTH_BUFFER_BIT);
-		handModel_.Draw(*ctx.defaultShader, skinShader_, *ctx.blockAtlas, winW, winH);
-	}
-
-	// Draw third-person player model
+	// Draw the third-person model before transparent fluids so submerged
+	// geometry is visibly covered by the fluid surface.
 	if(ctx.gameState == GameState::PLAYING && thirdPersonView) {
 		static bool loggedThirdPersonDrawCall = false;
 		if(!loggedThirdPersonDrawCall) {
@@ -673,6 +704,43 @@ bool WorldSession::Frame(double dt, int displayedFps, int winW, int winH, AppCon
 			ctx.camera->Forward(),
 			false
 		);
+	}
+
+	if(!(debugView && debugWireframeOnly)) {
+		ctx.grid->Draw(*ctx.defaultShader, *ctx.blockAtlas, proj, view, lightSpaceMatrix);
+
+		std::vector<Grid::FloatBlock> fallingVisual;
+		for(const Physics::FallingBlock& fb : ctx.physics->GetFallingBlocks()) {
+			fallingVisual.push_back({fb.pos, fb.blockID});
+		}
+		ctx.grid->DrawFloatBlocks(fallingVisual, *ctx.defaultShader, *ctx.blockAtlas, proj, view, lightSpaceMatrix);
+
+		if (ctx.fluidGrid && fluidShader_.Program() != 0) {
+			static int sFluidDbgFrames = 0;
+			if (++sFluidDbgFrames <= 3) {
+				std::fprintf(stderr, "[FluidDebug] Player pos: (%.2f, %.2f, %.2f) | proj far=200\n",
+					ctx.player->position.x, ctx.player->position.y, ctx.player->position.z);
+			}
+			fluidShader_.Use();
+			fluidShader_.SetVec3("uSunDirection", sunDir.x, sunDir.y, sunDir.z);
+			fluidShader_.SetVec3("uSunColor", 0.95f, 0.93f, 0.90f);
+			fluidShader_.SetVec3("uAmbientColor", 0.36f, 0.39f, 0.44f);
+			fluidShader_.SetVec3("uPointLightPos", 0.0f, 0.0f, 0.0f);
+			fluidShader_.SetVec3("uPointLightColor", 0.0f, 0.0f, 0.0f);
+			fluidShader_.SetFloat("uPointLightRange", 1.0f);
+			fluidShader_.SetFloat("uPointLightIntensity", 0.0f);
+			fluidShader_.SetFloat("uFluidAlpha", 0.82f);
+			fluidShader_.SetInt("uShadowMap", 1);
+			ctx.fluidGrid->Draw(fluidShader_, *ctx.blockAtlas, proj, view, lightSpaceMatrix,
+			                    [&](glm::ivec3 pos) { return ctx.grid->HasBlockAt(pos); });
+		}
+	}
+
+	
+	// Draw first-person hand model
+	if (ctx.gameState == GameState::PLAYING && showGameplayUi && !thirdPersonView) {
+		glClear(GL_DEPTH_BUFFER_BIT);
+		handModel_.Draw(*ctx.defaultShader, skinShader_, *ctx.blockAtlas, winW, winH);
 	}
 
 	glClear(GL_DEPTH_BUFFER_BIT);
@@ -759,6 +827,7 @@ bool WorldSession::Frame(double dt, int displayedFps, int winW, int winH, AppCon
 			if(debugStance) {
 				ImGui::Separator();
 				ImGui::Text("Stance: %s", ctx.player->getPosture());
+				ImGui::Text("Fluid State: %s", ctx.player->getFluidState());
 			}
 
 			if(debugVelocity) {
@@ -770,7 +839,7 @@ bool WorldSession::Frame(double dt, int displayedFps, int winW, int winH, AppCon
 			ImGui::End();
 		}
 		if(showGameplayUi) {
-			ctx.hotbar->Draw(*ctx.blockRegistry, winW, winH);
+			ctx.hotbar->Draw(*ctx.blockRegistry, ctx.fluidRegistry, winW, winH);
 		}
 
 	} else if(ctx.gameState == GameState::PAUSE_MENU) {
@@ -804,11 +873,12 @@ bool WorldSession::Frame(double dt, int displayedFps, int winW, int winH, AppCon
 				ctx.currentWorldHeader.playerPos    = ctx.player->position;
 				ctx.currentWorldHeader.hasPlayerPos = true;
 				std::filesystem::create_directories(ctx.worldsDir);
-				if(!WorldFile::Save(ctx.worldSavePath, ctx.currentWorldHeader, *ctx.grid)) {
+				if(!WorldFile::Save(ctx.worldSavePath, ctx.currentWorldHeader, *ctx.grid, *ctx.fluidGrid)) {
 					std::fprintf(stderr, "Warning: world save failed for '%s'\n", ctx.worldSavePath.c_str());
 				}
 			}
 			ctx.grid->Clear();
+			if (ctx.fluidGrid) ctx.fluidGrid->Clear();
 			ctx.gameState  = GameState::MAIN_MENU;
 			returnedToMenu = true;
 		}

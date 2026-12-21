@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <cstdio>
 #include <cstdint>
 #include <vector>
 
@@ -232,6 +233,18 @@ void HandModel::SetBlock(uint32_t blockID, const BlockRegistry& registry, const 
 
     heldBlockMesh_.SetFaceTiles(atlas, block->faceTiles);
     heldBlockID_ = blockID;
+    hasHeldBlock_ = true;
+}
+
+void HandModel::SetFluid(const FluidData& fd, const AtlasTexture& atlas) {
+    static bool sLoggedFluid = false;
+    if (!sLoggedFluid) {
+        std::fprintf(stderr, "[HandDebug] SetFluid called: fluidID=%u atlas=%dx%d initialized=%s\n",
+            fd.fluidID, atlas.Width(), atlas.Height(), initialized_ ? "yes" : "no");
+        sLoggedFluid = true;
+    }
+    heldBlockMesh_.SetFaceTiles(atlas, fd.faceTiles);
+    heldBlockID_ = fd.fluidID;
     hasHeldBlock_ = true;
 }
 

@@ -609,7 +609,8 @@ bool MenuSession::Frame(int winW, int winH, AppContext& ctx, WorldSession& world
 					ctx.structureOrigin    = sh.origin;
 					ctx.hotbar->SetSlot(0, GRASS);    ctx.hotbar->SetSlot(1, DIRT);
 					ctx.hotbar->SetSlot(2, STONE);    ctx.hotbar->SetSlot(3, ANDESITE);
-					ctx.hotbar->SetSlot(4, SAND);     ctx.hotbar->SetSlot(5, SNOW);
+					ctx.hotbar->SetSlot(4, SAND);     ctx.hotbar->SetSlot(5, 13); //? LAVA
+					ctx.hotbar->SetSlot(6, 12); //? WATER
 					ctx.hotbar->SetSlot(7, OAK_LEAVES); ctx.hotbar->SetSlot(8, OAK_LOGS);
 					WorldFile::Header dummy;
 					worldSession.Enter(ctx, dummy, loadPath);
@@ -621,7 +622,7 @@ bool MenuSession::Frame(int winW, int winH, AppContext& ctx, WorldSession& world
 				ctx.isStructureSession = false;
 				ctx.grid->Clear();
 				WorldFile::Header h;
-				if(WorldFile::Load(loadPath, h, *ctx.grid)) {
+				if(WorldFile::Load(loadPath, h, *ctx.grid, *ctx.fluidGrid)) {
 					{
 						for (const auto& dp : h.datapacks) {
 							const std::string blocksPath  = (fs::path(dp) / "blocks.data").string();
@@ -633,19 +634,20 @@ bool MenuSession::Frame(int winW, int winH, AppContext& ctx, WorldSession& world
 								ctx.physics->SetConstants(*ctx.physicsConstants);
 						}
 					}
-					if (ctx.fluidRegistry && ctx.fluidGrid) {
-						ctx.fluidGrid->Clear();
+					if (ctx.fluidRegistry && ctx.fluidGrid && ctx.fluidGrid->FluidCount() == 0) {
 						TerrainGen::Params fluidParams;
 						fluidParams.seed = h.seed;
 						if (h.worldType == WorldFile::WorldType::Superflat)
 							fluidParams.superflatLayers = h.superflatLayers;
 						else if (h.worldType == WorldFile::WorldType::SingleBiome)
 							fluidParams.forceBiome = h.singleBiome;
-						TerrainGen::GenerateFluids(*ctx.fluidGrid, *ctx.grid, *ctx.fluidRegistry, fluidParams);
+						TerrainGen::GenerateFluids(*ctx.fluidGrid, *ctx.grid, *ctx.fluidRegistry,
+						                          ctx.biomeRegistry, fluidParams);
 					}
 					ctx.hotbar->SetSlot(0, GRASS);    ctx.hotbar->SetSlot(1, DIRT);
 					ctx.hotbar->SetSlot(2, STONE);    ctx.hotbar->SetSlot(3, ANDESITE);
-					ctx.hotbar->SetSlot(4, SAND);     ctx.hotbar->SetSlot(5, SNOW);
+					ctx.hotbar->SetSlot(4, SAND);     ctx.hotbar->SetSlot(5, 13); //? LAVA
+					ctx.hotbar->SetSlot(6, 12); //? WATER
 					ctx.hotbar->SetSlot(7, OAK_LEAVES); ctx.hotbar->SetSlot(8, OAK_LOGS);
 					worldSession.Enter(ctx, h, loadPath);
 					ctx.gameState = GameState::PLAYING;
@@ -690,7 +692,8 @@ bool MenuSession::Frame(int winW, int winH, AppContext& ctx, WorldSession& world
 
 				ctx.hotbar->SetSlot(0, GRASS);      ctx.hotbar->SetSlot(1, DIRT);
 				ctx.hotbar->SetSlot(2, STONE);      ctx.hotbar->SetSlot(3, ANDESITE);
-				ctx.hotbar->SetSlot(4, SAND);       ctx.hotbar->SetSlot(5, SNOW);
+				ctx.hotbar->SetSlot(4, SAND);     ctx.hotbar->SetSlot(5, 13); //? LAVA
+				ctx.hotbar->SetSlot(6, 12); //? WATER
 				ctx.hotbar->SetSlot(7, OAK_LEAVES); ctx.hotbar->SetSlot(8, OAK_LOGS);
 
 				for(int dx = -2; dx <= 2; ++dx) {
@@ -741,17 +744,19 @@ bool MenuSession::Frame(int winW, int winH, AppContext& ctx, WorldSession& world
 
 				if (ctx.fluidRegistry && ctx.fluidGrid) {
 					ctx.fluidGrid->Clear();
-					TerrainGen::GenerateFluids(*ctx.fluidGrid, *ctx.grid, *ctx.fluidRegistry, genParams);
+					TerrainGen::GenerateFluids(*ctx.fluidGrid, *ctx.grid, *ctx.fluidRegistry,
+					                          ctx.biomeRegistry, genParams);
 				}
 
 				ctx.hotbar->SetSlot(0, GRASS);    ctx.hotbar->SetSlot(1, DIRT);
 				ctx.hotbar->SetSlot(2, STONE);    ctx.hotbar->SetSlot(3, ANDESITE);
-				ctx.hotbar->SetSlot(4, SAND);     ctx.hotbar->SetSlot(5, SNOW);
+				ctx.hotbar->SetSlot(4, SAND);     ctx.hotbar->SetSlot(5, 13); //? LAVA
+				ctx.hotbar->SetSlot(6, 12); //? WATER
 				ctx.hotbar->SetSlot(7, OAK_LEAVES); ctx.hotbar->SetSlot(8, OAK_LOGS);
 
 				fs::create_directories(ctx.worldsDir);
 				const std::string newPath = ctx.worldsDir + std::to_string(h.seed) + ".world";
-				WorldFile::Save(newPath, h, *ctx.grid);
+				WorldFile::Save(newPath, h, *ctx.grid, *ctx.fluidGrid);
 
 				worldSession.Enter(ctx, h, newPath);
 				ctx.gameState = GameState::PLAYING;

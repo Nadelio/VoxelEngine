@@ -1,5 +1,6 @@
 #pragma once
 
+#include <algorithm>
 #include <cstdint>
 #include <string>
 #include <vector>
@@ -42,8 +43,24 @@ struct FluidData {
     // Terrain generation parameters
     float tempMin  = -1.0f, tempMax  =  1.0f;
     int   elevMin  = -255,  elevMax  =  256;
+    int   depthMin = 0, depthMax = 512;
+    bool  hasTempRule = false;
+    bool  hasElevRule = false;
+    bool  hasDepthRule = false;
     bool  hasGenRules = false;
 
+    // An empty biome list or the "all" tag allows every biome.
+    bool AllowsBiome(const std::string& biome) const {
+        return biomes.empty()
+            || std::find(biomes.begin(), biomes.end(), "all") != biomes.end()
+            || std::find(biomes.begin(), biomes.end(), biome) != biomes.end();
+    }
+
+    bool AllowsDepth(int depth) const {
+        return !hasDepthRule || (depth >= depthMin && depth <= depthMax);
+    }
+
+    std::vector<std::string> biomes;
     std::vector<std::string> groups;
 };
 

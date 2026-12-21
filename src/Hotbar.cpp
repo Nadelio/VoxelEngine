@@ -1,5 +1,6 @@
 #include "Hotbar.hpp"
 
+#include <cstdio>
 #include <imgui.h>
 
 void Hotbar::SetSlot(int slot, uint32_t blockID) {
@@ -37,7 +38,8 @@ uint32_t Hotbar::CurrentBlockID() const {
     return slots_[selectedSlot_].blockID;
 }
 
-void Hotbar::Draw(const BlockRegistry& registry, int viewportW, int viewportH) const {
+void Hotbar::Draw(const BlockRegistry& blockRegistry, const FluidRegistry* fluidRegistry,
+                  int viewportW, int viewportH) const {
     constexpr float kSlotSize  = 52.0f;
     constexpr float kIconSize  = 40.0f;
     constexpr float kPad       = 4.0f;
@@ -75,7 +77,9 @@ void Hotbar::Draw(const BlockRegistry& registry, int viewportW, int viewportH) c
         }
 
         if (slots_[i].hasBlock) {
-            const BlockData* blockData = registry.Get(slots_[i].blockID);
+            const BlockData*  blockData = blockRegistry.Get(slots_[i].blockID);
+            const FluidData*  fluidData = (!blockData && fluidRegistry)
+                                          ? fluidRegistry->Get(slots_[i].blockID) : nullptr;
             if (blockData && blockData->atlas) {
                 const FaceTile& tile = blockData->faceTiles[static_cast<int>(CubeFace::Top)];
                 const std::array<float, 8> uv = blockData->atlas->TileUV32(tile.x, tile.y);
@@ -84,7 +88,32 @@ void Hotbar::Draw(const BlockRegistry& registry, int viewportW, int viewportH) c
                 ImGui::ImageButton(("##slot" + std::to_string(i)).c_str(),
                     ImTextureRef(static_cast<ImTextureID>(blockData->atlas->TextureID())),
                     ImVec2{kIconSize, kIconSize}, uv0, uv1);
+            } else if (fluidData && fluidData->atlas) {
+                const FaceTile& tile = fluidData->faceTiles[static_cast<int>(CubeFace::Top)];
+                const std::array<float, 8> uv = fluidData->atlas->TileUV32(tile.x, tile.y);
+                const ImVec2 uv0{uv[6], uv[7]};
+                const ImVec2 uv1{uv[2], uv[3]};
+                static bool sLoggedFluid = false;
+                if (!sLoggedFluid) {
+                    std::fprintf(stderr, "[HotbarDebug] Drawing fluid icon: id=%u tile=(%d,%d) atlas=%dx%d texID=%u uv0=(%.3f,%.3f) uv1=(%.3f,%.3f)\n",
+                        slots_[i].blockID, tile.x, tile.y,
+                        fluidData->atlas->Width(), fluidData->atlas->Height(),
+                        fluidData->atlas->TextureID(),
+                        uv0.x, uv0.y, uv1.x, uv1.y);
+                    sLoggedFluid = true;
+                }
+                ImGui::ImageButton(("##slot" + std::to_string(i)).c_str(),
+                    ImTextureRef(static_cast<ImTextureID>(fluidData->atlas->TextureID())),
+                    ImVec2{kIconSize, kIconSize}, uv0, uv1);
             } else {
+                static bool sLoggedFallback = false;
+                if (!sLoggedFallback) {
+                    std::fprintf(stderr, "[HotbarDebug] Slot %d falling back to plain button: blockID=%u blockData=%s fluidData=%s\n",
+                        i, slots_[i].blockID,
+                        blockData ? "valid" : "null",
+                        fluidData ? "valid" : "null");
+                    sLoggedFallback = true;
+                }
                 ImGui::Button(("##slot" + std::to_string(i)).c_str(), ImVec2{kSlotSize, kSlotSize});
             }
         } else {

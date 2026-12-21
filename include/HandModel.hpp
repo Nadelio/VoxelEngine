@@ -8,6 +8,7 @@
 #include "AtlasTexture.hpp"
 #include "BlockRegistry.hpp"
 #include "CubeMesh.hpp"
+#include "FluidRegistry.hpp"
 #include "Shader.hpp"
 #include "SkinUV.hpp"
 #include "SkinTexture.hpp"
@@ -28,6 +29,7 @@ public:
     void Update(float dtSeconds);
 
     void SetBlock(uint32_t blockID, const BlockRegistry& registry, const AtlasTexture& atlas);
+    void SetFluid(const FluidData& fd, const AtlasTexture& atlas);
     void ClearBlock();
 
     void Draw(

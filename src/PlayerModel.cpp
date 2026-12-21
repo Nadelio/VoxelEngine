@@ -622,7 +622,11 @@ void PlayerModel::UpdateAnimation(const Physics::Entity& player, float dtSeconds
 
     // TODO: implement all player states (like falling, landing, etc.)
     std::string stateTag = "idle";
-    if(player.posture == Physics::PostureState::CRAWLING) {
+    if(player.fluidState == Physics::FluidState::SWIMMING) {
+        stateTag = "swim";
+    } else if(player.fluidState == Physics::FluidState::WADING) {
+        stateTag = "wade";
+    } else if(player.posture == Physics::PostureState::CRAWLING) {
         stateTag = moving ? "crawl" : "prone";
     } else if(player.posture == Physics::PostureState::CROUCHING && moving) {
         stateTag = "crouch_walk";

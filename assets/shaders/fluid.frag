@@ -81,6 +81,7 @@ float SampleShadow(vec3 worldPos, vec3 normal) {
 void main() {
     vec2 tileUV = mod(vUV - vTileOrigin, uTileSize) + vTileOrigin;
     vec4 color = texture(uAtlas, tileUV);
+
     if(color.a < 0.05) discard;
 
     vec3 normal = normalize(vNormal);

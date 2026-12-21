@@ -9,6 +9,7 @@
 #include <SDL3/SDL_opengl.h>
 
 #include "AtlasTexture.hpp"
+#include "BlockRegistry.hpp"
 #include "FluidRegistry.hpp"
 #include "Shader.hpp"
 
@@ -37,27 +38,33 @@ public:
     bool     HasFluid   (int x, int y, int z) const;
     uint32_t GetFluidID (int x, int y, int z) const;
     uint8_t  GetFluidLevel(int x, int y, int z) const;
+    bool HasFluidInAABB(const glm::vec3& min, const glm::vec3& max) const;
+
+    void VisitFluids(const std::function<void(glm::ivec3, uint32_t, uint8_t, bool)>& callback) const;
 
     void Clear();
     void MarkAllDirty();
 
     // Eagerly rebuild all chunk meshes (call after bulk placement).
-    void RebuildAll(const AtlasTexture& atlas);
+    void RebuildAll(const AtlasTexture& atlas,
+                    const std::function<bool(glm::ivec3)>& hasBlockAt);
 
     int FluidCount() const;
 
-    // Run one fluid simulation step.
+    // Run one snapshot-based simulation step (at most one cell of propagation).
     //   hasBlockAt  - returns true if a solid block occupies that world position
-    //   getBlockID  - returns the block ID at that position (0 = none/air)
+    //   getBlockID  - returns the block ID; hasBlockAt distinguishes air from block ID 0
     //   setBlock    - called by interaction rules to place a block (replaces fluid)
     void Tick(const std::function<bool(glm::ivec3)>&          hasBlockAt,
               const std::function<uint32_t(glm::ivec3)>&      getBlockID,
-              const std::function<void(glm::ivec3, uint32_t)>& setBlock);
+              const std::function<void(glm::ivec3, uint32_t)>& setBlock,
+              const BlockRegistry& blocks);
 
     // Render all fluid chunks. Call with depth-write disabled and blending enabled.
     void Draw(Shader& shader, const AtlasTexture& atlas,
               const glm::mat4& projection, const glm::mat4& view,
-              const glm::mat4& lightSpaceMatrix);
+              const glm::mat4& lightSpaceMatrix,
+              const std::function<bool(glm::ivec3)>& hasBlockAt);
 
     // --- Internal accessors used by mesh generation helpers ---
     uint8_t  GetLevelAtWorld(int x, int y, int z) const;
@@ -79,6 +86,8 @@ private:
         GLuint vbo      = 0;
         GLuint ebo      = 0;
         int  indexCount = 0;
+        std::vector<glm::vec3> faceCenters;
+        std::vector<uint32_t> sortedIndices;
     };
 
     struct IVec3Hash {
@@ -97,7 +106,9 @@ private:
     FluidChunk* GetChunk        (glm::ivec3 chunkPos);
     const FluidChunk* GetChunk  (glm::ivec3 chunkPos) const;
 
-    void RebuildChunkMesh(glm::ivec3 chunkPos, FluidChunk& chunk, const AtlasTexture& atlas);
+    void MarkDirtyAround(glm::ivec3 pos);
+    void RebuildChunkMesh(glm::ivec3 chunkPos, FluidChunk& chunk, const AtlasTexture& atlas,
+                          const std::function<bool(glm::ivec3)>& hasBlockAt);
     bool EnsureChunkGPU  (FluidChunk& chunk);
     static bool LoadGLFunctions();
 

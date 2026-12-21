@@ -23,6 +23,12 @@ struct PhysicsConstants {
     float crouchEyeFromFeet = 1.15f;
     float crawlHeight       = 0.80f;
     float crawlEyeFromFeet  = 0.70f;
+
+    float wadingSpeedMultiplier = 0.55f;
+    float swimmingSpeedMultiplier = 1.25f;
+    float swimmingGravityScale = 0.20f;
+    float swimmingUpSpeed = 4.50f;
+    float waterDrag = 10.0f;
 };
 
 // Loads key : value pairs from a DataFormat file into 'out'.
@@ -55,5 +61,10 @@ inline bool LoadPhysicsConstants(const std::string& path, PhysicsConstants& out)
     readFloat("crouch_eye_from_feet",     out.crouchEyeFromFeet);
     readFloat("crawl_height",             out.crawlHeight);
     readFloat("crawl_eye_from_feet",      out.crawlEyeFromFeet);
+    readFloat("wading_speed_multiplier",   out.wadingSpeedMultiplier);
+    readFloat("swimming_speed_multiplier", out.swimmingSpeedMultiplier);
+    readFloat("swimming_gravity_scale",    out.swimmingGravityScale);
+    readFloat("swimming_up_speed",         out.swimmingUpSpeed);
+    readFloat("water_drag",                out.waterDrag);
     return true;
 }

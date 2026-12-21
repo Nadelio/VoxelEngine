@@ -56,6 +56,7 @@ struct WorldSession {
 	bool Frame(double dt, int displayedFps, int winW, int winH, AppContext& ctx);
 
 private:
+	void UpdateFluidState(AppContext& ctx, bool sprinting);
 	bool EnsureShadowResources();
 	glm::mat4 BuildLightSpaceMatrix(const AppContext& ctx) const;
 	void RenderShadowPass(const AppContext& ctx, const glm::mat4& lightSpaceMatrix, int winW, int winH);

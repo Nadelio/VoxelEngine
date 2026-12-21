@@ -181,7 +181,7 @@ int main() {
 	const std::string fragShaderPath          = ResolveAssetPath("assets/shaders/voxel.frag"sv);
 	const std::string wireframeVertShaderPath = ResolveAssetPath("assets/shaders/wireframe.vert"sv);
 	const std::string wireframeFragShaderPath = ResolveAssetPath("assets/shaders/wireframe.frag"sv);
-	const std::string blockAtlasPNGPath       = ResolveAssetPath("assets/block_atlas.png"sv);
+	const std::string blockAtlasPNGPath       = ResolveAssetPath("assets/textures/block_atlas.png"sv);
 	const std::string itemAtlasPNGPath        = ResolveAssetPath("assets/item_atlas.png"sv);
 	const std::string defaultSkinPath         = ResolveAssetPath("assets/textures/skins/Debug.png"sv);
 	const std::string physicsConstantsPath    = ResolveAssetPath("assets/data/physics_constants.data"sv);
@@ -211,7 +211,7 @@ int main() {
 	AtlasTexture blockAtlas;
 	if(!blockAtlas.LoadFromFile(blockAtlasPNGPath)) {
 		std::fprintf(stderr, "Tried block atlas PNG at: %s\n", blockAtlasPNGPath.c_str());
-		std::fprintf(stderr, "Block atlas load failed. Add assets/block_atlas.png.\n");
+		std::fprintf(stderr, "Block atlas load failed. Add assets/textures/block_atlas.png.\n");
 		quit(1);
 	}
 

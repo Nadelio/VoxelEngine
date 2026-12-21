@@ -177,6 +177,24 @@ target_include_directories(VoxelEngine PRIVATE
 
 target_link_libraries(VoxelEngine PRIVATE ${SDL3_LINK_TARGET} OpenGL::GL)
 target_link_libraries(VoxelEngine PRIVATE imgui)
+
+option(VOXEL_BUILD_FLUID_TESTS "Build focused fluid simulation and rendering tests" OFF)
+if(VOXEL_BUILD_FLUID_TESTS)
+    enable_testing()
+    add_executable(FluidGridTests
+        tests/FluidGridTests.cpp
+        src/FluidGrid.cpp
+        src/AtlasTexture.cpp
+        src/Shader.cpp
+        src/DataFormat.cpp
+    )
+    target_include_directories(FluidGridTests PRIVATE include ${GLM_ROOT} ${STB_ROOT})
+    target_link_libraries(FluidGridTests PRIVATE ${SDL3_LINK_TARGET} OpenGL::GL)
+    add_test(NAME fluid_simulation COMMAND FluidGridTests)
+    add_test(NAME fluid_rendering COMMAND FluidGridTests --render)
+    set_tests_properties(fluid_simulation fluid_rendering PROPERTIES WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}")
+endif()
+
 if(WIN32)
     target_link_libraries(VoxelEngine PRIVATE ole32 shell32)
 endif()

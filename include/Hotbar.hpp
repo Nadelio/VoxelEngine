@@ -5,6 +5,7 @@
 
 #include "BlockRegistry.hpp"
 #include "CubeMesh.hpp"
+#include "FluidRegistry.hpp"
 
 class Hotbar {
 public:
@@ -29,7 +30,8 @@ public:
 
     // Renders the hotbar as an ImGui window.
     // Must be called between DebugOverlay::NewFrame() and DebugOverlay::Render().
-    void Draw(const BlockRegistry& registry, int viewportW, int viewportH) const;
+    void Draw(const BlockRegistry& blockRegistry, const FluidRegistry* fluidRegistry,
+              int viewportW, int viewportH) const;
 
 private:
     struct Slot {

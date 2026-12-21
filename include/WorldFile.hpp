@@ -6,8 +6,9 @@
 
 #include "Grid.hpp"
 #include "TerrainGen.hpp"
+#include "FluidGrid.hpp"
 
-// Format (version 2):
+// Format (version 5):
 // Header
 //   [4]  magic          : "VXLW"
 //   [1]  version        : uint8  (1=legacy, 2=current)
@@ -64,14 +65,16 @@ struct WorldFile {
     // Save the current grid to `path`. Returns true on success.
     static bool Save(const std::string& path,
                      const Header& header,
-                     const Grid& grid);
+                     const Grid& grid,
+                     const FluidGrid& fluidGrid);
 
     // Load a world file from `path`.
     // On success: populates `headerOut`, clears `grid`, and fills it with the saved blocks.
     // Returns false and leaves the grid unmodified on any error.
     static bool Load(const std::string& path,
                      Header& headerOut,
-                     Grid& grid);
+                     Grid& grid,
+                     FluidGrid& fluidGrid);
 
     // Read only the header from a world file, without loading block data.
     // Useful for listing worlds without the memory cost of loading the full grid.

@@ -11,12 +11,9 @@ This is the list of things to complete before survival mode
 				- Define in `./assets/data/fluids.data`
 			- Fluid rendering
 				- mimic MC-style of fluid rendering
-			- Fix fluid rendering so they actually appear
 		- Swimmming
-			- Wading state (enter wading state if in fluid and not sprinting)
-				- Wading animation
-			- Swimming state (enter swimming state if in fluid and sprinting)
-				- Swimming animation
+			- Wading animation
+			- Swimming animation
 		- Water generates based on elevation
 			- Low elevation and medium temperature
 	- Wood
@@ -47,9 +44,6 @@ This is the list of things to complete before survival mode
 - Simple In-game Debug CLI
 	- open debug cli with `open_cli` keybind (default is `/`)
 	- `set <block/fluid ID> (x,y,z)`
-	- `give block|item <abs ID>`
+	- `give <absolute ID>`, the absolute ID is all the block, fluid, and item IDs appeneded in that order (so blocks, then fluids, then items, starting from 0)
 	- `tp self (x,y,z)`
-	- `reload`, reloads assets/ folder
-- Fix bug with `.data` parser where `float[0f]` fails to parse bc it expects a `]` but gets a `f`.
-- Debug hotkey for reloading data/ needs to be updated to include all the new files
-- Fluids aren't being rendered properly in hand or when placed
+	- `reload`, reloads entire assets/ folder

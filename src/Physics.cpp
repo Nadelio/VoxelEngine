@@ -145,7 +145,10 @@ void Physics::StepEntityEuler(Entity& entity,
         current2D += (step >= diffLen) ? diff : (glm::normalize(diff) * step);
     } else {
         const float speed = glm::length(current2D);
-        const float dragRate = entity.onGround ? constants.groundFriction : constants.airResistance;
+        const float dragRate =
+            entity.fluidState == FluidState::SWIMMING || entity.fluidState == FluidState::WADING
+                ? constants.waterDrag
+                : (entity.onGround ? constants.groundFriction : constants.airResistance);
         const float drag  = dragRate * deltaSeconds;
         if (speed <= drag) {
             current2D = glm::vec2(0.0f);
@@ -155,18 +158,33 @@ void Physics::StepEntityEuler(Entity& entity,
     }
 
     const float hSpeed = glm::length(current2D);
-    if (hSpeed > constants.maxVelocity) {
-        current2D *= (constants.maxVelocity / hSpeed);
+    const float horizontalLimit =
+        entity.fluidState == FluidState::SWIMMING
+            ? constants.maxVelocity * constants.swimmingSpeedMultiplier
+            : constants.maxVelocity;
+    if (hSpeed > horizontalLimit) {
+        current2D *= (horizontalLimit / hSpeed);
     }
 
     entity.velocity.x = current2D.x;
     entity.velocity.z = current2D.y;
 
-    if (entity.onGround && jumpRequested) {
+    if (entity.fluidState == FluidState::SWIMMING && jumpRequested) {
+        entity.velocity.y = constants.swimmingUpSpeed;
+        entity.onGround = false;
+    } else if (entity.fluidState == FluidState::WADING && jumpRequested) {
+        entity.velocity.y = constants.jumpSpeed * 0.35f;
+        entity.onGround = false;
+    } else if (entity.onGround && jumpRequested) {
         entity.velocity.y = constants.jumpSpeed;
         entity.onGround   = false;
     } else if (entity.onGround) {
         entity.velocity.y = -constants.gravity * deltaSeconds;
+    } else if (entity.fluidState == FluidState::SWIMMING) {
+        entity.velocity.y -= constants.gravity * constants.swimmingGravityScale * deltaSeconds;
+        entity.velocity.y = std::clamp(entity.velocity.y, -3.0f, constants.swimmingUpSpeed);
+    } else if (entity.fluidState == FluidState::WADING) {
+        entity.velocity.y -= constants.gravity * 0.55f * deltaSeconds;
     } else {
         entity.velocity.y -= constants.gravity * deltaSeconds;
     }

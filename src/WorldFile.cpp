@@ -126,15 +126,16 @@ namespace {
 
 bool WorldFile::Save(const std::string& path,
                      const Header& header,
-                     const Grid& grid) {
+                     const Grid& grid,
+                     const FluidGrid& fluidGrid) {
     std::FILE* f = std::fopen(path.c_str(), "wb");
     if (!f) return false;
 
     // header
     // magic
     if (std::fwrite("VXLW", 1, 4, f) != 4)          goto fail;
-    // version 4
-    if (!writeU8(f, 4))                               goto fail;
+    // version 5: adds explicit block/fluid section lengths and fluid records
+    if (!writeU8(f, 5))                               goto fail;
     // seed (int64)
     if (!writeI64(f, header.seed))                    goto fail;
     // world type
@@ -184,6 +185,33 @@ bool WorldFile::Save(const std::string& path,
         });
         std::vector<uint8_t> payload;
         if (!Compress::Encode(raw.data(), raw.size(), payload)) goto fail;
+        if (payload.size() > 0xFFFFFFFFu) goto fail;
+        if (!writeU32(f, static_cast<uint32_t>(payload.size()))) goto fail;
+        if (std::fwrite(payload.data(), 1, payload.size(), f) != payload.size()) goto fail;
+    }
+
+    // fluid records
+    {
+        std::vector<uint8_t> raw;
+        fluidGrid.VisitFluids([&](glm::ivec3 pos, uint32_t fluidID, uint8_t level, bool isSource) {
+            auto pushU32 = [&](uint32_t v) {
+                raw.push_back(static_cast<uint8_t>(v        & 0xFF));
+                raw.push_back(static_cast<uint8_t>((v >>  8) & 0xFF));
+                raw.push_back(static_cast<uint8_t>((v >> 16) & 0xFF));
+                raw.push_back(static_cast<uint8_t>((v >> 24) & 0xFF));
+            };
+            pushU32(fluidID);
+            pushU32(static_cast<uint32_t>(pos.x));
+            pushU32(static_cast<uint32_t>(pos.y));
+            pushU32(static_cast<uint32_t>(pos.z));
+            raw.push_back(level);
+            raw.push_back(isSource ? 1u : 0u);
+        });
+        std::vector<uint8_t> payload;
+        if (!Compress::Encode(raw.data(), raw.size(), payload)) goto fail;
+        if (payload.size() > 0xFFFFFFFFu) goto fail;
+        if (std::fwrite("FLD!", 1, 4, f) != 4) goto fail;
+        if (!writeU32(f, static_cast<uint32_t>(payload.size()))) goto fail;
         if (std::fwrite(payload.data(), 1, payload.size(), f) != payload.size()) goto fail;
     }
 
@@ -197,7 +225,8 @@ fail:
 
 bool WorldFile::Load(const std::string& path,
                      Header& headerOut,
-                     Grid& grid) {
+                     Grid& grid,
+                     FluidGrid& fluidGrid) {
     std::FILE* f = std::fopen(path.c_str(), "rb");
     if (!f) return false;
 
@@ -209,7 +238,7 @@ bool WorldFile::Load(const std::string& path,
 
     // version
     uint8_t version;
-    if (!readU8(f, version) || version < 1 || version > 4) goto fail;
+    if (!readU8(f, version) || version < 1 || version > 5) goto fail;
 
     // seed
     if (version == 1) {
@@ -279,9 +308,16 @@ bool WorldFile::Load(const std::string& path,
         struct BlockRecord { uint32_t id; int32_t x, y, z; uint8_t rotation = 0; };
         std::vector<BlockRecord> records;
 
-        if (version == 4) {
+        if (version >= 4) {
             std::vector<uint8_t> fileBuf;
-            {
+            if (version == 5) {
+                uint32_t blockPayloadSize;
+                if (!readU32(f, blockPayloadSize)) goto fail;
+                fileBuf.resize(blockPayloadSize);
+                if (blockPayloadSize > 0 &&
+                    std::fread(fileBuf.data(), 1, blockPayloadSize, f) != blockPayloadSize)
+                    goto fail;
+            } else {
                 uint8_t chunk[4096];
                 std::size_t n;
                 while ((n = std::fread(chunk, 1, sizeof(chunk), f)) > 0)
@@ -338,6 +374,44 @@ bool WorldFile::Load(const std::string& path,
         for (const auto& r : records) {
             grid.AddBlockBulk(r.x, r.y, r.z, r.id, r.rotation);
         }
+    }
+
+    fluidGrid.Clear();
+    if (version == 5) {
+        char marker[4];
+        if (std::fread(marker, 1, 4, f) != 4 ||
+            std::memcmp(marker, "FLD!", 4) != 0)
+            goto fail;
+        uint32_t fluidPayloadSize;
+        if (!readU32(f, fluidPayloadSize)) goto fail;
+        std::vector<uint8_t> fileBuf(fluidPayloadSize);
+        if (fluidPayloadSize > 0 &&
+            std::fread(fileBuf.data(), 1, fluidPayloadSize, f) != fluidPayloadSize)
+            goto fail;
+        std::vector<uint8_t> raw;
+        if (!Compress::Decode(fileBuf.data(), fileBuf.size(), raw)) goto fail;
+        std::size_t pos = 0;
+        while (pos + 18 <= raw.size()) {
+            auto readRawU32 = [&](uint32_t& value) {
+                value = static_cast<uint32_t>(raw[pos])
+                      | (static_cast<uint32_t>(raw[pos + 1]) << 8)
+                      | (static_cast<uint32_t>(raw[pos + 2]) << 16)
+                      | (static_cast<uint32_t>(raw[pos + 3]) << 24);
+                pos += 4;
+            };
+            uint32_t fluidID, ux, uy, uz;
+            readRawU32(fluidID);
+            readRawU32(ux);
+            readRawU32(uy);
+            readRawU32(uz);
+            const int32_t x = static_cast<int32_t>(ux);
+            const int32_t y = static_cast<int32_t>(uy);
+            const int32_t z = static_cast<int32_t>(uz);
+            const uint8_t level = raw[pos++];
+            const bool isSource = raw[pos++] != 0;
+            fluidGrid.SetFluidBulk(x, y, z, fluidID, level, isSource);
+        }
+        fluidGrid.MarkAllDirty();
     }
 
     std::fclose(f);

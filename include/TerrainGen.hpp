@@ -59,10 +59,11 @@ public:
     static void Generate(Grid& grid, const BlockRegistry& registry,
                          const BiomeRegistry* biomes, const Params& params);
 
-    // Fill fluidGrid with fluid sources at low-elevation empty positions based on the
-    // registered fluid generation rules.  Call after Generate().
+    // Fill fluidGrid with fluid sources at eligible positions based on registered rules.
+    // Fluid depth is measured downward from sea level. Call after Generate().
     static void GenerateFluids(FluidGrid& fluidGrid, const Grid& blockGrid,
-                                const FluidRegistry& fluidRegistry, const Params& params);
+                                const FluidRegistry& fluidRegistry, const BiomeRegistry* biomes,
+                                const Params& params);
 
     // Returns the surface Y at world position (x, z) for the given params.
     static int SampleSurfaceY(float x, float z, const Params& p);

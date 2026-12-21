@@ -417,8 +417,8 @@ void TerrainGen::Generate(Grid& grid, const BlockRegistry& registry, const Biome
 }
 
 void TerrainGen::GenerateFluids(FluidGrid& fluidGrid, const Grid& blockGrid,
-                                 const FluidRegistry& fluidRegistry, const Params& p) {
-    if (p.superflatLayers.empty() == false) return;
+                                 const FluidRegistry& fluidRegistry, const BiomeRegistry* biomes,
+                                 const Params& p) {
     if (fluidRegistry.Fluids().empty()) return;
 
     const int halfW = p.worldWidth  / 2;
@@ -426,16 +426,52 @@ void TerrainGen::GenerateFluids(FluidGrid& fluidGrid, const Grid& blockGrid,
     const int seaLevel = p.baseHeight;
 
     for (const auto& [fid, fd] : fluidRegistry.Fluids()) {
-        if (!fd.hasGenRules) {
-            // if no rules, use the default sea-level fill
-        }
-
         for (int z = -halfD; z < halfD; ++z)
         for (int x = -halfW; x < halfW; ++x) {
+            const float fx = static_cast<float>(x);
+            const float fz = static_cast<float>(z);
+            const std::string biome = GetBiomeAt(fx, fz, biomes, p);
+
             if (fd.hasGenRules) {
-                const float temp = SampleTemperature(static_cast<float>(x),
-                                                     static_cast<float>(z), p);
-                if (temp < fd.tempMin || temp > fd.tempMax) continue;
+                const float temp = SampleTemperature(fx, fz, p);
+                if (fd.hasTempRule && (temp < fd.tempMin || temp > fd.tempMax)) continue;
+                if (!fd.AllowsBiome(biome)) continue;
+
+                const int surfaceY = p.superflatLayers.empty()
+                    ? SampleSurfaceY(fx, fz, p)
+                    : [&]() {
+                        int top = p.baseHeight;
+                        for (const auto& layer : p.superflatLayers) top += layer.thickness;
+                        return top - 1;
+                    }();
+                if (fd.hasElevRule && (surfaceY < fd.elevMin || surfaceY > fd.elevMax)) continue;
+
+                if (p.superflatLayers.empty()) {
+                    if (surfaceY >= seaLevel) continue;
+                    for (int y = surfaceY + 1; y <= seaLevel; ++y) {
+                        const int depth = seaLevel - y;
+                        if (!fd.AllowsDepth(depth)) continue;
+                        if (blockGrid.HasBlockAt({x, y, z}) || fluidGrid.HasFluid(x, y, z))
+                            continue;
+                        const bool isSource = (depth == fd.depthMin);
+                        fluidGrid.SetFluidBulk(x, y, z, fid,
+                                               isSource
+                                                   ? static_cast<uint8_t>(fd.sourceLevel)
+                                                   : static_cast<uint8_t>(std::max(1, fd.sourceLevel - (depth - fd.depthMin))),
+                                               isSource);
+                    }
+                } else {
+                    for (int y = seaLevel - fd.sourceLevel + 1; y <= seaLevel; ++y) {
+                        const int depth = seaLevel - y;
+                        if (!fd.AllowsDepth(depth)) continue;
+                        if (blockGrid.HasBlockAt({x, y, z}) || fluidGrid.HasFluid(x, y, z))
+                            continue;
+                        const bool isSource = (depth == fd.depthMin);
+                        fluidGrid.SetFluidBulk(x, y, z, fid,
+                                               static_cast<uint8_t>(fd.sourceLevel), isSource);
+                    }
+                }
+                continue;
             }
 
             for (int y = seaLevel; y > seaLevel - fd.sourceLevel; --y) {

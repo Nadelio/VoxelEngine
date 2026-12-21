@@ -198,9 +198,13 @@ namespace DataFormat {
                         ++pos;
                 }
 
-                return {isFloat ? TK::Float : TK::Integer,
-                        src.substr(start, pos - start),
-                        line};
+                const std::string text = src.substr(start, pos - start);
+                if (pos < src.size() && (src[pos] == 'f' || src[pos] == 'F')) {
+                    isFloat = true;
+                    ++pos;
+                }
+
+                return {isFloat ? TK::Float : TK::Integer, text, line};
             }
         };
 

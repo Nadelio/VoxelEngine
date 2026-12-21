@@ -5,6 +5,34 @@
 # A fluid can have 0 or more interaction entries
 
 fluid: {
+    id: 13
+    name: "LAVA"
+    source_level: 6
+    creates_sources: false
+    entry: {
+        fluid: "WATER"
+        direction: tag[sides]
+        change_to: "GRANITE"
+    }
+
+    texture_map: {
+        front: int[2, 4]
+        back: int[2, 4]
+        left: int[2, 4]
+        right: int[2, 4]
+        top: int[2, 4]
+        bottom: int[2, 4]
+    }
+
+    generation_rules: { # deep caves in any biome and temperature
+        temp: -1.0..1.0
+        elevation: -255..256
+        depth: 128..512
+        biome: tag[all]
+    }
+}
+
+fluid: {
     id: 12 # fluids and blocks share ID space
     name: "WATER" # name of fluid
     source_level: 8 # how many levels the fluid has before not being able to spread any farther
@@ -34,11 +62,11 @@ fluid: {
         bottom: int[1, 4]
     }
 
-    generation_rules: { # how the fluid generates
-        temp: -1.0..1.0
-        elevation: -255..256
-        depth: 0..512
-        biome: tag[all]
+    generation_rules: { # surface water in temperate/warm, low-elevation regions
+        temp: -0.5..0.5
+        elevation: 0..255
+        depth: 0..0
+        biome: tag[forest, plains]
     }
 
     group: EXAMPLE # water is a part of the EXAMPLE fluid group
