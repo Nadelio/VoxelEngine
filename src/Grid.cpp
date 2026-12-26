@@ -1,5 +1,6 @@
 #include "Grid.hpp"
 #include "TransparentRenderQueue.hpp"
+#include "LightingRenderer.hpp"
 
 #include <array>
 #include <algorithm>
@@ -275,8 +276,75 @@ void Grid::RebuildUpdatingBlocks() {
 }
 
 void Grid::SetRegistry(const BlockRegistry* registry) {
+    if (!animations_.empty()) {
+        animations_.clear();
+        ++animationShadowRevision_;
+        for (auto& [coord, chunk] : chunks_) chunk->MarkDirty();
+    }
     registry_ = registry;
+    ++revision_;
+    RecordChange({}, true);
     RebuildUpdatingBlocks();
+}
+
+void Grid::MarkAnimationDirty(glm::ivec3 pos) {
+    const auto it = chunks_.find(ChunkCoord(pos));
+    if (it != chunks_.end()) it->second->MarkDirty();
+    ++animationShadowRevision_;
+}
+
+const std::vector<BlockModelVertex>* Grid::AnimatedVertices(glm::ivec3 pos) const {
+    const auto it = animations_.find(pos);
+    return it == animations_.end() ? nullptr : &it->second.Vertices();
+}
+
+glm::mat4 Grid::AnimationRootTransform(glm::ivec3 pos) const {
+    const auto it = animations_.find(pos);
+    if (it == animations_.end()) return glm::mat4(1.0f);
+    const BlockData* block = registry_ ? registry_->Get(GetBlockID(pos)) : nullptr;
+    if (!block) throw std::runtime_error("Animated block is no longer registered.");
+    return it->second.NodeDelta(block->modelConfig.rootNode);
+}
+
+bool Grid::SetBlockAnimation(glm::ivec3 pos, const std::string& state) {
+    if (!registry_ || !HasBlockAt(pos)) return false;
+    const BlockData* block = registry_->Get(GetBlockID(pos));
+    if (!block || !block->animatedModel || !block->modelConfig.animation.states.count(state)) return false;
+    auto [it, inserted] = animations_.try_emplace(pos);
+    if (inserted) it->second.Reset(block->animatedModel, block->modelConfig.animation, false);
+    if (it->second.IsPlayingState(state)) return true;
+    if (!it->second.SetState(state)) return false;
+    MarkAnimationDirty(pos);
+    return true;
+}
+
+bool Grid::ClearBlockAnimation(glm::ivec3 pos) {
+    if (!animations_.erase(pos)) return false;
+    MarkAnimationDirty(pos);
+    return true;
+}
+
+void Grid::UpdateBlockAnimations(float seconds) {
+    if (!std::isfinite(seconds) || seconds < 0.0f)
+        throw std::invalid_argument("Invalid block animation elapsed time.");
+    for (auto& [pos, player] : animations_)
+        if (player.Advance(seconds)) MarkAnimationDirty(pos);
+}
+
+void Grid::RecordChange(glm::ivec3 position, bool all) {
+    if (changes_.empty()) changes_.resize(4096);
+    changes_[revision_ % changes_.size()] = {revision_, position, all};
+}
+
+bool Grid::ChangesSince(std::uint64_t revision, std::vector<glm::ivec3>& positions) const {
+    if (revision == revision_) return true;
+    if (changes_.empty() || revision > revision_ || revision_ - revision > changes_.size()) return false;
+    for (std::uint64_t current = revision + 1; current <= revision_; ++current) {
+        const Change& change = changes_[current % changes_.size()];
+        if (change.revision != current || change.all) return false;
+        positions.push_back(change.position);
+    }
+    return true;
 }
 
 int Grid::FloorDiv(int a, int b) {
@@ -360,6 +428,8 @@ bool Grid::AddBlock(int x, int y, int z, uint32_t blockID, uint8_t rotation, uin
             layers = bd->layers.defaultLayers;
     }
     it->second->SetBlock(lp.x, lp.y, lp.z, blockID, rotation, layers);
+    ++revision_;
+    RecordChange(worldPos);
     AddUpdatingBlock(worldPos, blockID);
     it->second->MarkDirty();
     MarkNeighborChunksDirty(worldPos, cc, lp);
@@ -381,6 +451,7 @@ void Grid::AddBlockBulk(int x, int y, int z, uint32_t blockID, uint8_t rotation,
         it = chunks_.emplace(cc, std::make_unique<Chunk>()).first;
     }
     if (it->second->HasBlock(lp.x, lp.y, lp.z)) {
+        animations_.erase(worldPos);
         RemoveUpdatingBlock(worldPos);
         gravityBlocks_.erase(worldPos);
         growthDueTimes_.erase(worldPos);
@@ -390,6 +461,8 @@ void Grid::AddBlockBulk(int x, int y, int z, uint32_t blockID, uint8_t rotation,
             layers = bd->layers.defaultLayers;
     }
     it->second->SetBlock(lp.x, lp.y, lp.z, blockID, rotation, layers);
+    ++revision_;
+    RecordChange(worldPos);
     AddUpdatingBlock(worldPos, blockID);
     if (registry_) {
         const BlockData* bd = registry_->Get(blockID);
@@ -405,6 +478,9 @@ bool Grid::RemoveBlock(glm::ivec3 pos) {
 
     const glm::ivec3 lp = LocalPos(pos, cc);
     if (!it->second->RemoveBlock(lp.x, lp.y, lp.z)) return false;
+    animations_.erase(pos);
+    ++revision_;
+    RecordChange(pos);
 
     it->second->MarkDirty();
     MarkNeighborChunksDirty(pos, cc, lp);
@@ -430,8 +506,11 @@ bool Grid::RemoveBlock(glm::ivec3 pos) {
 }
 
 void Grid::Clear() {
+    ++revision_;
+    RecordChange({}, true);
     ++updatingBlocksGeneration_;
     chunks_.clear();
+    animations_.clear();
     gravityBlocks_.clear();
     updatingBlocks_.clear();
     updatingBlockIndices_.clear();
@@ -472,6 +551,8 @@ uint32_t Grid::GetBlockID(glm::ivec3 pos) const {
 }
 
 void Grid::RebuildVisibility() {
+    ++revision_;
+    RecordChange({}, true);
     for (auto& [coord, chunk] : chunks_) {
         chunk->MarkDirty();
     }
@@ -479,6 +560,8 @@ void Grid::RebuildVisibility() {
 
 void Grid::RebuildAll(const AtlasTexture& atlas) {
     if (!registry_) return;
+    ++revision_;
+    RecordChange({}, true);
     for (auto& [coord, chunk] : chunks_) {
         const glm::ivec3 origin = coord * Chunk::kSize;
         chunk->MarkDirty();
@@ -486,7 +569,7 @@ void Grid::RebuildAll(const AtlasTexture& atlas) {
             [this](glm::ivec3 p) -> std::optional<Chunk::Neighbor> {
                 if (!HasBlockAt(p)) return std::nullopt;
                 return Chunk::Neighbor{GetBlockID(p), GetBlockLayers(p)};
-            });
+            }, [this](glm::ivec3 p) { return AnimatedVertices(p); });
     }
 }
 
@@ -530,6 +613,8 @@ bool Grid::SetBlockLayers(glm::ivec3 pos, uint8_t layers) {
     if (!block || !block->layers.enabled ||
         layers < block->layers.minLayers || layers > block->layers.maxLayers) return false;
     if (!it->second->SetBlockLayers(lp.x, lp.y, lp.z, layers)) return false;
+    ++revision_;
+    RecordChange(pos);
     MarkNeighborChunksDirty(pos, cc, lp);
     return true;
 }
@@ -607,9 +692,11 @@ namespace {
         }};
     }
 
-    bool ChunkInFrustum(const std::array<Plane, 6>& planes, const glm::ivec3& coord) {
-        const glm::vec3 minPt = glm::vec3(coord * Chunk::kSize);
-        const glm::vec3 maxPt = minPt + glm::vec3(Chunk::kSize);
+    bool ChunkInFrustum(const std::array<Plane, 6>& planes, const glm::ivec3& coord,
+                        const Chunk& chunk) {
+        const glm::vec3 origin = glm::vec3(coord * Chunk::kSize);
+        const glm::vec3 minPt = origin + chunk.MeshMin();
+        const glm::vec3 maxPt = origin + chunk.MeshMax();
         constexpr float kFrustumPadding = 2.0f;
         for (const auto& p : planes) {
             const float px = (p.nx >= 0.0f) ? maxPt.x : minPt.x;
@@ -624,18 +711,14 @@ namespace {
 
 void Grid::Draw(Shader& shader, const AtlasTexture& atlas,
                 const glm::mat4& projection, const glm::mat4& view,
-                const glm::mat4& lightSpaceMatrix, TransparentRenderQueue* transparentQueue) {
+                const glm::mat4& lightSpaceMatrix, TransparentRenderQueue* transparentQueue,
+                const LightingRenderer* lightingRenderer, const LightingFrame* lightingFrame) {
     if (!registry_) return;
 
     shader.Use();
     shader.SetInt("uAtlas", 0);
     atlas.Bind(GL_TEXTURE0);
 
-    const float tileW = static_cast<float>(MeshConstants::kTilePixelSize) /
-                        static_cast<float>(atlas.Width() > 0 ? atlas.Width() : 1);
-    const float tileH = static_cast<float>(MeshConstants::kTilePixelSize) /
-                        static_cast<float>(atlas.Height() > 0 ? atlas.Height() : 1);
-    shader.SetVec2("uTileSize", tileW, tileH);
     shader.SetInt("uShadowMap", 1);
     shader.SetMat4("uLightSpaceMatrix", glm::value_ptr(lightSpaceMatrix));
     const glm::mat4 cameraTransform = glm::inverse(view);
@@ -655,7 +738,16 @@ void Grid::Draw(Shader& shader, const AtlasTexture& atlas,
     const auto      planes = ExtractFrustumPlanes(pv);
     TransparentRenderQueue localQueue;
     TransparentRenderQueue& queue = transparentQueue ? *transparentQueue : localQueue;
-    std::vector<std::pair<Chunk*, glm::ivec3>> cutouts;
+    struct VisibleChunk {
+        Chunk* chunk;
+        glm::ivec3 origin;
+        int lightOffset = -1;
+        int lightCount = 0;
+    };
+    std::vector<VisibleChunk> visible;
+    std::vector<std::uint32_t> lightIndices;
+    const size_t lightIndexCapacity = lightingRenderer && lightingFrame && !lightingFrame->points.empty()
+        ? lightingRenderer->ChunkLightIndexCapacity() : 0;
 
     for (auto& [coord, chunk] : chunks_) {
         if (chunk->IsDirty()) {
@@ -664,33 +756,59 @@ void Grid::Draw(Shader& shader, const AtlasTexture& atlas,
                 [this](glm::ivec3 p) -> std::optional<Chunk::Neighbor> {
                     if (!HasBlockAt(p)) return std::nullopt;
                     return Chunk::Neighbor{GetBlockID(p), GetBlockLayers(p)};
-                });
+                }, [this](glm::ivec3 p) { return AnimatedVertices(p); });
         }
         if (chunk->IndexCount() == 0) continue;
-        if (!ChunkInFrustum(planes, coord)) continue;
+        if (!ChunkInFrustum(planes, coord, *chunk)) continue;
 
         const glm::ivec3 origin = coord * Chunk::kSize;
+        VisibleChunk entry{chunk.get(), origin};
+        if (lightingRenderer && lightingFrame && !lightingFrame->points.empty() && chunk->CanCullLights()) {
+            entry.lightOffset = static_cast<int>(lightIndices.size());
+            // Cube UVs map 32 texels to one world unit. The padding covers texel-center
+            // reconstruction and floating-point rounding at the mesh boundary.
+            const glm::vec3 padding(1.0f);
+            LightingRenderer::AppendAffectingLights(*lightingFrame,
+                glm::vec3(origin) + chunk->MeshMin() - padding,
+                glm::vec3(origin) + chunk->MeshMax() + padding, lightIndices);
+            if (lightIndices.size() > lightIndexCapacity) {
+                lightIndices.resize(static_cast<size_t>(entry.lightOffset));
+                entry.lightOffset = -1;
+            } else {
+                entry.lightCount = static_cast<int>(lightIndices.size() - static_cast<size_t>(entry.lightOffset));
+            }
+        }
+        visible.push_back(entry);
+    }
+    if (lightingRenderer && lightingFrame && !lightingFrame->points.empty())
+        lightingRenderer->UploadChunkLightIndices(lightIndices);
+    for (const VisibleChunk& entry : visible) {
+        Chunk* chunk = entry.chunk;
+        const glm::ivec3 origin = entry.origin;
         const glm::mat4 model  = glm::translate(glm::mat4(1.0f), glm::vec3(origin));
         const glm::mat4 mvp    = pv * model;
         shader.SetMat4("uMVP", glm::value_ptr(mvp));
         shader.SetMat4("uModel", glm::value_ptr(model));
-        chunk->DrawOpaque();
-        if (chunk->HasCutoutFaces()) cutouts.emplace_back(chunk.get(), origin);
-        chunk->QueueTransparentFaces(queue, shader, origin);
+        chunk->DrawOpaque(shader, entry.lightOffset, entry.lightCount);
+        chunk->QueueTransparentFaces(queue, shader, origin, entry.lightOffset, entry.lightCount);
     }
 
-    if (!cutouts.empty()) {
+    if (!visible.empty()) {
         const GLboolean cullEnabled = glIsEnabled(GL_CULL_FACE);
         GLint depthFunc;
         glGetIntegerv(GL_DEPTH_FUNC, &depthFunc);
         glDisable(GL_CULL_FACE);
         if (depthFunc == GL_LESS) glDepthFunc(GL_LEQUAL);
-        for (const auto& [chunk, origin] : cutouts) {
+        for (const VisibleChunk& entry : visible) {
+            Chunk* chunk = entry.chunk;
+            if (!chunk->HasCutoutFaces()) continue;
+            const glm::ivec3 origin = entry.origin;
             const glm::mat4 model = glm::translate(glm::mat4(1.0f), glm::vec3(origin));
             shader.SetMat4("uMVP", glm::value_ptr(pv * model));
             shader.SetMat4("uModel", glm::value_ptr(model));
-            chunk->DrawCutout();
+            chunk->DrawCutout(shader, entry.lightOffset, entry.lightCount);
         }
+        shader.SetInt("uUseChunkLightList", 0);
         if (depthFunc == GL_LESS) glDepthFunc(GL_LESS);
         if (cullEnabled) glEnable(GL_CULL_FACE);
     }
@@ -707,6 +825,7 @@ void Grid::DrawShadowMap(Shader& shader, const AtlasTexture& atlas, const glm::m
                    static_cast<float>(MeshConstants::kTilePixelSize) / static_cast<float>(atlas.Width() > 0 ? atlas.Width() : 1),
                    static_cast<float>(MeshConstants::kTilePixelSize) / static_cast<float>(atlas.Height() > 0 ? atlas.Height() : 1));
     atlas.Bind(GL_TEXTURE0);
+    const auto planes = ExtractFrustumPlanes(lightSpaceMatrix);
 
     for (auto& [coord, chunk] : chunks_) {
         if (chunk->IsDirty()) {
@@ -715,15 +834,16 @@ void Grid::DrawShadowMap(Shader& shader, const AtlasTexture& atlas, const glm::m
                 [this](glm::ivec3 p) -> std::optional<Chunk::Neighbor> {
                     if (!HasBlockAt(p)) return std::nullopt;
                     return Chunk::Neighbor{GetBlockID(p), GetBlockLayers(p)};
-                });
+                }, [this](glm::ivec3 p) { return AnimatedVertices(p); });
         }
         if (chunk->IndexCount() == 0) continue;
+        if (!ChunkInFrustum(planes, coord, *chunk)) continue;
 
         const glm::ivec3 origin = coord * Chunk::kSize;
         const glm::mat4 model = glm::translate(glm::mat4(1.0f), glm::vec3(origin));
         const glm::mat4 lightMvp = lightSpaceMatrix * model;
         shader.SetMat4("uLightMVP", glm::value_ptr(lightMvp));
-        chunk->DrawShadow();
+        chunk->DrawShadow(shader);
     }
 }
 
@@ -906,13 +1026,9 @@ void Grid::DrawFloatBlocks(const std::vector<FloatBlock>& blocks,
 
     shader.Use();
     shader.SetInt("uAtlas", 0);
+    shader.SetInt("uNativeUV", 0);
     atlas.Bind(GL_TEXTURE0);
 
-    const float tileW = static_cast<float>(MeshConstants::kTilePixelSize) /
-                        static_cast<float>(atlas.Width() > 0 ? atlas.Width() : 1);
-    const float tileH = static_cast<float>(MeshConstants::kTilePixelSize) /
-                        static_cast<float>(atlas.Height() > 0 ? atlas.Height() : 1);
-    shader.SetVec2("uTileSize", tileW, tileH);
     shader.SetInt("uShadowMap", 1);
     shader.SetMat4("uLightSpaceMatrix", glm::value_ptr(lightSpaceMatrix));
 
@@ -932,6 +1048,16 @@ void Grid::DrawFloatBlocks(const std::vector<FloatBlock>& blocks,
         const BlockData* data = registry_->Get(fb.blockID);
         if (!data) continue;
 
+        const AtlasTexture& texture = data->Texture(atlas);
+        if (data->customAtlas && data->customAtlas->TextureID() == 0 &&
+            !data->customAtlas->LoadFromFile(data->customTextureFile))
+            throw std::runtime_error("Could not upload custom atlas for block " + data->name);
+        texture.Bind(GL_TEXTURE0);
+        if (data->materialTextures) data->materialTextures->Bind(shader, texture);
+        else MaterialTextures::Disable(shader);
+        const float tileW = float(MeshConstants::kTilePixelSize) / float(std::max(1, texture.Width()));
+        const float tileH = float(MeshConstants::kTilePixelSize) / float(std::max(1, texture.Height()));
+        shader.SetVec2("uTileSize", tileW, tileH);
         const float height = data->layers.Height(fb.layers);
         float verts[24 * 10];
         int idx = 0;
@@ -988,7 +1114,7 @@ void Grid::DrawFloatBlocks(const std::vector<FloatBlock>& blocks,
 }
 
 void Grid::DrawFloatBlocksShadow(const std::vector<FloatBlock>& blocks,
-                                 Shader& shadowShader,
+                                 Shader& shadowShader, const AtlasTexture& atlas,
                                  const glm::mat4& lightSpaceMatrix) {
     if (blocks.empty()) return;
     if (!InitFallMesh()) return;
@@ -1004,15 +1130,31 @@ void Grid::DrawFloatBlocksShadow(const std::vector<FloatBlock>& blocks,
     };
 
     shadowShader.Use();
-    shadowShader.SetInt("uUseAtlas", 0);
+    shadowShader.SetInt("uUseAtlas", 1);
+    shadowShader.SetInt("uAtlas", 0);
+    shadowShader.SetInt("uNativeUV", 0);
     pglBindVertexArray(gFallVao);
 
     for (const FloatBlock& fb : blocks) {
+        const BlockData* data = registry_ ? registry_->Get(fb.blockID) : nullptr;
+        if (!data) continue;
+        const AtlasTexture& texture = data->Texture(atlas);
+        if (data->customAtlas && data->customAtlas->TextureID() == 0 &&
+            !data->customAtlas->LoadFromFile(data->customTextureFile))
+            throw std::runtime_error("Could not upload custom atlas for block " + data->name);
+        texture.Bind(GL_TEXTURE0);
+        const float tileW = float(MeshConstants::kTilePixelSize) / float(std::max(1, texture.Width()));
+        const float tileH = float(MeshConstants::kTilePixelSize) / float(std::max(1, texture.Height()));
+        shadowShader.SetVec2("uTileSize", tileW, tileH);
+        const float height = data->layers.Height(fb.layers);
         float verts[24 * 10];
         int idx = 0;
 
         for (int f = 0; f < 6; ++f) {
             const FaceLayout& fi = kFaces[f];
+            const FaceTile& tile = data->faceTiles[static_cast<size_t>(f)];
+            const float u0 = tile.x * tileW;
+            const float v0 = tile.y * tileH;
             const float dFace = fi.normalDir * 0.5f;
 
             for (int v = 0; v < 4; ++v) {
@@ -1025,10 +1167,12 @@ void Grid::DrawFloatBlocksShadow(const std::vector<FloatBlock>& blocks,
                 verts[idx++] = pos.x;
                 verts[idx++] = pos.y;
                 verts[idx++] = pos.z;
-                verts[idx++] = 0.0f;
-                verts[idx++] = 0.0f;
-                verts[idx++] = 0.0f;
-                verts[idx++] = 0.0f;
+                verts[idx++] = u0 + ((v == 1 || v == 2) ? tileW : 0.0f);
+                verts[idx++] = fi.V == 1 && hiV
+                    ? v0 + (1.0f - height) * tileH
+                    : v0 + ((v == 0 || v == 1) ? tileH : 0.0f);
+                verts[idx++] = u0;
+                verts[idx++] = v0;
                 glm::vec3 normal(0.0f);
                 normal[fi.N] = static_cast<float>(fi.normalDir);
                 verts[idx++] = normal.x;
@@ -1040,8 +1184,6 @@ void Grid::DrawFloatBlocksShadow(const std::vector<FloatBlock>& blocks,
         pglBindBuffer(GL_ARRAY_BUFFER, gFallVbo);
         pglBufferData(GL_ARRAY_BUFFER, sizeof(verts), verts, GL_DYNAMIC_DRAW);
 
-        const BlockData* data = registry_ ? registry_->Get(fb.blockID) : nullptr;
-        const float height = data ? data->layers.Height(fb.layers) : 1.0f;
         glm::mat4 model = glm::translate(glm::mat4(1.0f), fb.pos + glm::vec3(0, (height - 1.0f) * 0.5f, 0));
         model = glm::scale(model, glm::vec3(1.0f, height, 1.0f));
         const glm::mat4 lightMvp = lightSpaceMatrix * model;

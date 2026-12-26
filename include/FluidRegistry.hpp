@@ -90,7 +90,9 @@ public:
         return groups_.emplace(grp.name, grp).second;
     }
 
-    void Clear() { fluids_.clear(); groups_.clear(); nameToID_.clear(); }
+    void Clear() { fluids_.clear(); groups_.clear(); nameToID_.clear(); idOffset_ = 0; }
+    void SetIDOffset(uint32_t offset) { idOffset_ = offset; }
+    uint32_t IDOffset() const { return idOffset_; }
 
     const FluidData* Get(uint32_t id) const {
         auto it = fluids_.find(id);
@@ -119,4 +121,5 @@ private:
     std::unordered_map<uint32_t, FluidData>       fluids_;
     std::unordered_map<std::string, FluidGroupData> groups_;
     std::unordered_map<std::string, uint32_t>     nameToID_;
+    uint32_t idOffset_ = 0;
 };

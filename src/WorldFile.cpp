@@ -128,14 +128,27 @@ bool WorldFile::Save(const std::string& path,
                      const Header& header,
                      const Grid& grid,
                      const FluidGrid& fluidGrid) {
+    if (fluidGrid.FluidCount() > 0 && !fluidGrid.GetRegistry()) {
+        std::fprintf(stderr, "Cannot save fluids without a fluid registry.\n");
+        return false;
+    }
+    bool validFluids = true;
+    fluidGrid.VisitFluids([&](glm::ivec3, uint32_t fluidID, uint8_t, bool) {
+        const FluidRegistry* registry = fluidGrid.GetRegistry();
+        if (!registry || fluidID < registry->IDOffset() || !registry->Get(fluidID))
+            validFluids = false;
+    });
+    if (!validFluids) {
+        std::fprintf(stderr, "Cannot save a world with unregistered fluid IDs.\n");
+        return false;
+    }
     std::FILE* f = std::fopen(path.c_str(), "wb");
     if (!f) return false;
 
     // header
     // magic
     if (std::fwrite("VXLW", 1, 4, f) != 4)          goto fail;
-    // version 5: adds explicit block/fluid section lengths and fluid records
-    if (!writeU8(f, 6))                               goto fail;
+    if (!writeU8(f, 7))                               goto fail;
     // seed (int64)
     if (!writeI64(f, header.seed))                    goto fail;
     // world type
@@ -164,6 +177,7 @@ bool WorldFile::Save(const std::string& path,
     if (!writeFloat(f, header.playerPos.x))           goto fail;
     if (!writeFloat(f, header.playerPos.y))           goto fail;
     if (!writeFloat(f, header.playerPos.z))           goto fail;
+    if (!writeU32(f, fluidGrid.GetRegistry() ? fluidGrid.GetRegistry()->IDOffset() : 0)) goto fail;
     // end-of-header sentinel
     if (!writeU8(f, 0xFF))                            goto fail;
 
@@ -227,11 +241,19 @@ fail:
 bool WorldFile::Load(const std::string& path,
                      Header& headerOut,
                      Grid& grid,
-                     FluidGrid& fluidGrid) {
+                     FluidGrid& fluidGrid,
+                     std::optional<uint32_t> legacyFluidOffset,
+                     bool* needsLegacyFluidOffset) {
+    if (needsLegacyFluidOffset) *needsLegacyFluidOffset = false;
     std::FILE* f = std::fopen(path.c_str(), "rb");
     if (!f) return false;
 
     Header h;
+    struct BlockRecord { uint32_t id; int32_t x, y, z; uint8_t rotation = 0; uint8_t layers = 0; };
+    struct FluidRecord { uint32_t id; int32_t x, y, z; uint8_t level; bool isSource; };
+    std::vector<BlockRecord> records;
+    std::vector<FluidRecord> fluidRecords;
+    uint32_t savedFluidOffset = 0;
 
     // magic
     char magic[4];
@@ -239,7 +261,7 @@ bool WorldFile::Load(const std::string& path,
 
     // version
     uint8_t version;
-    if (!readU8(f, version) || version < 1 || version > 6) goto fail;
+    if (!readU8(f, version) || version < 1 || version > 7) goto fail;
 
     // seed
     if (version == 1) {
@@ -297,6 +319,7 @@ bool WorldFile::Load(const std::string& path,
         if (!readFloat(f, h.playerPos.z)) goto fail;
         h.hasPlayerPos = true;
     }
+    if (version >= 7 && !readU32(f, savedFluidOffset)) goto fail;
 
     // end-of-header sentinel
     {
@@ -306,9 +329,6 @@ bool WorldFile::Load(const std::string& path,
 
     // block records
     {
-        struct BlockRecord { uint32_t id; int32_t x, y, z; uint8_t rotation = 0; uint8_t layers = 0; };
-        std::vector<BlockRecord> records;
-
         if (version >= 4) {
             std::vector<uint8_t> fileBuf;
             if (version >= 5) {
@@ -371,19 +391,8 @@ bool WorldFile::Load(const std::string& path,
             }
         }
 
-        // clear and fill the grid.
-        grid.Clear();
-        for (const auto& r : records) {
-            uint8_t layers = r.layers;
-            if (version < 6 && grid.GetRegistry()) {
-                const BlockData* block = grid.GetRegistry()->Get(r.id);
-                if (block && block->layers.enabled) layers = block->layers.maxLayers;
-            }
-            grid.AddBlockBulk(r.x, r.y, r.z, r.id, r.rotation, layers);
-        }
     }
 
-    fluidGrid.Clear();
     if (version >= 5) {
         char marker[4];
         if (std::fread(marker, 1, 4, f) != 4 ||
@@ -397,6 +406,20 @@ bool WorldFile::Load(const std::string& path,
             goto fail;
         std::vector<uint8_t> raw;
         if (!Compress::Decode(fileBuf.data(), fileBuf.size(), raw)) goto fail;
+        if (raw.size() % 18 != 0) goto fail;
+        if (version == 6 && !raw.empty() && !legacyFluidOffset) {
+            if (needsLegacyFluidOffset) *needsLegacyFluidOffset = true;
+            std::fprintf(stderr, "World '%s' needs its original fluid ID offset.\n", path.c_str());
+            goto fail;
+        }
+        if (!raw.empty() && !fluidGrid.GetRegistry()) {
+            std::fprintf(stderr, "Cannot load fluids without a fluid registry.\n");
+            goto fail;
+        }
+        if (version == 6 && legacyFluidOffset) {
+            savedFluidOffset = *legacyFluidOffset;
+            h.legacyFluidOffset = legacyFluidOffset;
+        }
         std::size_t pos = 0;
         while (pos + 18 <= raw.size()) {
             auto readRawU32 = [&](uint32_t& value) {
@@ -424,11 +447,36 @@ bool WorldFile::Load(const std::string& path,
                     if (const FluidData* lava = fluidGrid.GetRegistry()->GetByName("LAVA"))
                         fluidID = lava->fluidID;
                 }
+            } else {
+                if (fluidID < savedFluidOffset) {
+                    std::fprintf(stderr, "Invalid saved fluid ID %u for offset %u.\n", fluidID, savedFluidOffset);
+                    goto fail;
+                }
+                const uint64_t translated = static_cast<uint64_t>(fluidID - savedFluidOffset) +
+                                            fluidGrid.GetRegistry()->IDOffset();
+                if (translated > UINT32_MAX || !fluidGrid.GetRegistry()->Get(static_cast<uint32_t>(translated))) {
+                    std::fprintf(stderr, "Saved fluid ID %u cannot be resolved with offset %u.\n", fluidID, savedFluidOffset);
+                    goto fail;
+                }
+                fluidID = static_cast<uint32_t>(translated);
             }
-            fluidGrid.SetFluidBulk(x, y, z, fluidID, level, isSource);
+            fluidRecords.push_back({fluidID, x, y, z, level, isSource});
         }
-        fluidGrid.MarkAllDirty();
     }
+
+    grid.Clear();
+    for (const auto& r : records) {
+        uint8_t layers = r.layers;
+        if (version < 6 && grid.GetRegistry()) {
+            const BlockData* block = grid.GetRegistry()->Get(r.id);
+            if (block && block->layers.enabled) layers = block->layers.maxLayers;
+        }
+        grid.AddBlockBulk(r.x, r.y, r.z, r.id, r.rotation, layers);
+    }
+    fluidGrid.Clear();
+    for (const auto& r : fluidRecords)
+        fluidGrid.SetFluidBulk(r.x, r.y, r.z, r.id, r.level, r.isSource);
+    fluidGrid.MarkAllDirty();
 
     std::fclose(f);
     headerOut = h;
@@ -449,7 +497,7 @@ bool WorldFile::ReadHeader(const std::string& path, Header& headerOut) {
     if (std::fread(magic, 1, 4, f) != 4 || std::memcmp(magic, "VXLW", 4) != 0) goto fail;
 
     uint8_t version;
-    if (!readU8(f, version) || version < 1 || version > 6) goto fail;
+    if (!readU8(f, version) || version < 1 || version > 7) goto fail;
 
     // seed
     if (version == 1) {
@@ -503,6 +551,10 @@ bool WorldFile::ReadHeader(const std::string& path, Header& headerOut) {
         if (!readFloat(f, h.playerPos.y)) goto fail;
         if (!readFloat(f, h.playerPos.z)) goto fail;
         h.hasPlayerPos = true;
+    }
+    if (version >= 7) {
+        uint32_t savedFluidOffset;
+        if (!readU32(f, savedFluidOffset)) goto fail;
     }
 
     {

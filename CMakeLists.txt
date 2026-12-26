@@ -87,7 +87,9 @@ endif()
 add_executable(VoxelEngine
     main.cpp
     src/AtlasTexture.cpp
+    src/BlockAnimation.cpp
     src/BlockModelLoader.cpp
+    src/BlockLighting.cpp
     src/Camera.cpp
     src/Chunk.cpp
     src/CubeMesh.cpp
@@ -99,6 +101,9 @@ add_executable(VoxelEngine
     src/HandModel.cpp
     src/Hotbar.cpp
     src/JSON.cpp
+    src/Lighting.cpp
+    src/LightingRenderer.cpp
+    src/Skylight.cpp
     src/AnimationHandler.cpp
     src/FluidGrid.cpp
     src/MenuSession.cpp
@@ -190,6 +195,8 @@ if(VOXEL_BUILD_FLUID_TESTS)
         src/Shader.cpp
         src/TransparentRenderQueue.cpp
         src/DataFormat.cpp
+        src/Lighting.cpp
+        src/LightingRenderer.cpp
     )
     target_include_directories(FluidGridTests PRIVATE include ${GLM_ROOT} ${STB_ROOT})
     target_link_libraries(FluidGridTests PRIVATE ${SDL3_LINK_TARGET} OpenGL::GL)
@@ -203,6 +210,7 @@ if(VOXEL_BUILD_BLOCK_TESTS)
     enable_testing()
     add_executable(BlockUpdateTests
         tests/BlockUpdateTests.cpp
+        src/BlockAnimation.cpp
         src/AtlasTexture.cpp
         src/BlockModelLoader.cpp
         src/Camera.cpp
@@ -212,6 +220,9 @@ if(VOXEL_BUILD_BLOCK_TESTS)
         src/FluidGrid.cpp
         src/Grid.cpp
         src/HandModel.cpp
+        src/Lighting.cpp
+        src/LightingRenderer.cpp
+        src/Skylight.cpp
         src/Physics.cpp
         src/Shader.cpp
         src/SkinTexture.cpp
@@ -232,6 +243,7 @@ if(VOXEL_BUILD_TRANSLUCENCY_TESTS)
     enable_testing()
     add_executable(TranslucencyTests
         tests/TranslucencyTests.cpp
+        src/BlockAnimation.cpp
         src/AtlasTexture.cpp
         src/Camera.cpp
         src/Chunk.cpp
@@ -239,6 +251,9 @@ if(VOXEL_BUILD_TRANSLUCENCY_TESTS)
         src/DataFormat.cpp
         src/FluidGrid.cpp
         src/Grid.cpp
+        src/Lighting.cpp
+        src/LightingRenderer.cpp
+        src/Skylight.cpp
         src/Shader.cpp
         src/TransparentRenderQueue.cpp
     )
@@ -246,6 +261,115 @@ if(VOXEL_BUILD_TRANSLUCENCY_TESTS)
     target_link_libraries(TranslucencyTests PRIVATE ${SDL3_LINK_TARGET} OpenGL::GL)
     add_test(NAME translucency_rendering COMMAND TranslucencyTests)
     set_tests_properties(translucency_rendering PROPERTIES WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}")
+endif()
+
+option(VOXEL_BUILD_LIGHTING_TESTS "Build focused lighting and local-shadow tests" OFF)
+if(VOXEL_BUILD_LIGHTING_TESTS)
+    enable_testing()
+    add_executable(LightingTests
+        tests/LightingTests.cpp
+        src/Lighting.cpp
+        src/LightingRenderer.cpp
+        src/Shader.cpp
+    )
+    target_include_directories(LightingTests PRIVATE include ${GLM_ROOT})
+    target_link_libraries(LightingTests PRIVATE ${SDL3_LINK_TARGET} OpenGL::GL)
+    add_test(NAME lighting_data COMMAND LightingTests)
+    add_test(NAME lighting_rendering COMMAND LightingTests --render)
+    set_tests_properties(lighting_data lighting_rendering PROPERTIES WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}")
+endif()
+
+option(VOXEL_BUILD_RENDERER_TESTS "Build rendering scalability tests" OFF)
+if(VOXEL_BUILD_RENDERER_TESTS)
+    enable_testing()
+    add_executable(RendererBlockAnimationTests
+        renderer_tests/BlockAnimationTests.cpp
+        src/AtlasTexture.cpp
+        src/BlockAnimation.cpp
+        src/BlockModelLoader.cpp
+    )
+    target_include_directories(RendererBlockAnimationTests PRIVATE include ${GLM_ROOT} ${STB_ROOT} ${tinygltf_SOURCE_DIR})
+    target_link_libraries(RendererBlockAnimationTests PRIVATE ${SDL3_LINK_TARGET} OpenGL::GL)
+    add_test(NAME renderer_block_animation COMMAND RendererBlockAnimationTests)
+    set_tests_properties(renderer_block_animation PROPERTIES WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}")
+    add_executable(RendererBlockLightingTests
+        renderer_tests/BlockLightingTests.cpp
+        src/BlockAnimation.cpp
+        src/AtlasTexture.cpp
+        src/BlockLighting.cpp
+        src/BlockModelLoader.cpp
+        src/Camera.cpp
+        src/Chunk.cpp
+        src/CubeMesh.cpp
+        src/DataFormat.cpp
+        src/Grid.cpp
+        src/Lighting.cpp
+        src/LightingRenderer.cpp
+        src/Shader.cpp
+        src/TransparentRenderQueue.cpp
+    )
+    target_include_directories(RendererBlockLightingTests PRIVATE include ${GLM_ROOT} ${STB_ROOT} ${tinygltf_SOURCE_DIR})
+    target_link_libraries(RendererBlockLightingTests PRIVATE ${SDL3_LINK_TARGET} OpenGL::GL)
+    add_test(NAME renderer_block_lighting COMMAND RendererBlockLightingTests)
+    set_tests_properties(renderer_block_lighting PROPERTIES WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}")
+    add_executable(RendererLightingScaleTests
+        renderer_tests/LightingScaleTests.cpp
+        src/Lighting.cpp
+        src/LightingRenderer.cpp
+        src/Shader.cpp
+    )
+    target_include_directories(RendererLightingScaleTests PRIVATE include ${GLM_ROOT})
+    target_link_libraries(RendererLightingScaleTests PRIVATE ${SDL3_LINK_TARGET} OpenGL::GL)
+    add_test(NAME renderer_lighting_scale COMMAND RendererLightingScaleTests)
+    set_tests_properties(renderer_lighting_scale PROPERTIES WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}")
+    add_executable(RendererTranslucentGeometryTests
+        renderer_tests/TranslucentGeometryTests.cpp
+        src/AtlasTexture.cpp
+        src/Chunk.cpp
+        src/Lighting.cpp
+        src/LightingRenderer.cpp
+        src/Shader.cpp
+        src/TransparentRenderQueue.cpp
+    )
+    target_include_directories(RendererTranslucentGeometryTests PRIVATE include ${GLM_ROOT} ${STB_ROOT})
+    target_link_libraries(RendererTranslucentGeometryTests PRIVATE ${SDL3_LINK_TARGET} OpenGL::GL)
+    add_test(NAME renderer_translucent_geometry COMMAND RendererTranslucentGeometryTests)
+    set_tests_properties(renderer_translucent_geometry PROPERTIES WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}")
+    add_executable(RendererPlayerShadowTests
+        renderer_tests/PlayerShadowBoundsTests.cpp
+        src/AnimationHandler.cpp
+        src/AtlasTexture.cpp
+        src/BlockModelLoader.cpp
+        src/CapeModel.cpp
+        src/DataFormat.cpp
+        src/JSON.cpp
+        src/Lighting.cpp
+        src/LightingRenderer.cpp
+        src/PlayerModel.cpp
+        src/Shader.cpp
+        src/SkinTexture.cpp
+    )
+    target_include_directories(RendererPlayerShadowTests PRIVATE include ${GLM_ROOT} ${STB_ROOT} ${tinygltf_SOURCE_DIR})
+    target_link_libraries(RendererPlayerShadowTests PRIVATE ${SDL3_LINK_TARGET} OpenGL::GL)
+    add_test(NAME renderer_player_shadows COMMAND RendererPlayerShadowTests)
+    set_tests_properties(renderer_player_shadows PROPERTIES WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}")
+    add_executable(RendererHeldAtlasTests
+        renderer_tests/HeldAtlasTests.cpp
+        src/BlockAnimation.cpp
+        src/AtlasTexture.cpp
+        src/BlockModelLoader.cpp
+        src/CubeMesh.cpp
+        src/DataFormat.cpp
+        src/HandModel.cpp
+        src/Lighting.cpp
+        src/LightingRenderer.cpp
+        src/Shader.cpp
+        src/SkinTexture.cpp
+    )
+    target_include_directories(RendererHeldAtlasTests PRIVATE include ${GLM_ROOT} ${STB_ROOT} ${tinygltf_SOURCE_DIR})
+    target_link_libraries(RendererHeldAtlasTests PRIVATE ${SDL3_LINK_TARGET} OpenGL::GL)
+    add_test(NAME renderer_held_atlas COMMAND RendererHeldAtlasTests)
+    set_tests_properties(renderer_held_atlas PROPERTIES WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}")
 endif()
 
 if(WIN32)

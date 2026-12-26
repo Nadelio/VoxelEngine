@@ -16,6 +16,8 @@
 #include "Shader.hpp"
 
 class TransparentRenderQueue;
+class LightingRenderer;
+struct LightingFrame;
 
 // A voxel grid backed by 16×16×16 chunks, each sharing one combined GPU mesh.
 class Grid {
@@ -52,7 +54,8 @@ public:
     // Draw all blocks; lazily rebuilds any dirty chunk meshes before rendering.
     void Draw(Shader& shader, const AtlasTexture& atlas,
               const glm::mat4& projection, const glm::mat4& view,
-              const glm::mat4& lightSpaceMatrix, TransparentRenderQueue* transparentQueue = nullptr);
+              const glm::mat4& lightSpaceMatrix, TransparentRenderQueue* transparentQueue = nullptr,
+              const LightingRenderer* lightingRenderer = nullptr, const LightingFrame* lightingFrame = nullptr);
 
     void DrawShadowMap(Shader& shader, const AtlasTexture& atlas, const glm::mat4& lightSpaceMatrix);
 
@@ -73,6 +76,14 @@ public:
     // Immediately rebuild all chunk meshes (blocks must already be placed).
     // Call this on world entry to avoid a large hitch on the first draw frame.
     void RebuildAll(const AtlasTexture& atlas);
+    std::uint64_t Revision() const { return revision_; }
+    std::uint64_t AnimationShadowRevision() const { return animationShadowRevision_; }
+    bool SetBlockAnimation(glm::ivec3 pos, const std::string& state);
+    bool ClearBlockAnimation(glm::ivec3 pos);
+    void UpdateBlockAnimations(float seconds);
+    const std::vector<BlockModelVertex>* AnimatedVertices(glm::ivec3 pos) const;
+    glm::mat4 AnimationRootTransform(glm::ivec3 pos) const;
+    bool ChangesSince(std::uint64_t revision, std::vector<glm::ivec3>& positions) const;
 
     // Result of a camera ray-cast into the grid.
     struct LookedAtResult {
@@ -125,7 +136,7 @@ public:
 
     // Render a list of float-positioned blocks into the shadow map.
     void DrawFloatBlocksShadow(const std::vector<FloatBlock>& blocks,
-                               Shader& shadowShader,
+                               Shader& shadowShader, const AtlasTexture& atlas,
                                const glm::mat4& lightSpaceMatrix);
 
     // Returns the set of world positions that hold a gravity-affected block.
@@ -159,6 +170,14 @@ private:
     void MarkNeighborChunksDirty(glm::ivec3 worldPos, glm::ivec3 chunkCoord, glm::ivec3 localPos);
     void AddUpdatingBlock(glm::ivec3 pos, uint32_t blockID);
     void RemoveUpdatingBlock(glm::ivec3 pos);
+    void RecordChange(glm::ivec3 position, bool all = false);
+    void MarkAnimationDirty(glm::ivec3 pos);
+
+    struct Change {
+        std::uint64_t revision = 0;
+        glm::ivec3 position{};
+        bool all = false;
+    };
 
     LookedAtResult FindLookedAt(const glm::vec3& rayOrigin, const glm::vec3& rayDirection,
                                  float maxDistance) const;
@@ -171,4 +190,8 @@ private:
     std::unordered_map<glm::ivec3, uint32_t, IVec3Hash> decayChecks_;
     std::unordered_map<glm::ivec3, double, IVec3Hash> growthDueTimes_;
     uint64_t updatingBlocksGeneration_ = 0;
+    std::uint64_t revision_ = 0;
+    std::uint64_t animationShadowRevision_ = 0;
+    std::unordered_map<glm::ivec3, BlockAnimationPlayer, IVec3Hash> animations_;
+    std::vector<Change> changes_;
 };

@@ -1,4 +1,6 @@
 # direction tags: none, bottom, top, sides, any
+# Files under fluids/ are read recursively in sorted path order and merged by
+# fluid ID or group name. Interaction entries merge by target type and target.
 # only one fluid/block/group key is allowed in an entry
 # fluid/block keys can be the id or the name of the fluid/block
 # groups don't have ids so they always use the name of the group

@@ -158,7 +158,13 @@ void FluidGrid::VisitFluids(const std::function<void(glm::ivec3, uint32_t, uint8
             const glm::ivec3 worldPos = chunkPos * kChunkSize + glm::ivec3(lx, ly, lz);
             callback(worldPos, cell.fluidID, cell.level, cell.isSource);
         }
+
     }
+}
+
+void FluidGrid::VisitFluidChunks(const std::function<void(glm::ivec3)>& callback) const {
+    for (const auto& [pos, chunk] : chunks_)
+        if (chunk.cellCount > 0) callback(pos);
 }
 
 void FluidGrid::SetFluid(int x, int y, int z, uint32_t fluidID, uint8_t level, bool isSource) {
@@ -823,7 +829,7 @@ void FluidGrid::Draw(Shader& shader, const AtlasTexture& atlas,
         if (chunk.indexCount == 0 || chunk.vao == 0) continue;
         for (uint32_t i = 0; i < chunk.faces.size(); ++i) {
             queue.Add(chunk.faces[i].center, chunk.faces[i].normal, glm::ivec3(0), chunk.vao,
-                      static_cast<size_t>(i) * 6, shader);
+                      static_cast<size_t>(i) * 6, 6, shader);
         }
     }
     if (!transparentQueue) localQueue.Draw(atlas, projection, view);

@@ -1,5 +1,6 @@
-// c/c++ stdlib
+// c/c++ stdlib 
 #include <cstdio>
+#include <algorithm>
 #include <string>
 #include <memory>
 #include <array>
@@ -142,7 +143,8 @@ namespace {
 	}
 }
 
-int main() {
+int main(int argc, char** argv) {
+	const bool renderBenchmark = argc == 2 && std::strcmp(argv[1], "--render-benchmark") == 0;
 	// init SDL and OpenGL
 	if(!SDL_Init(SDL_INIT_VIDEO)) {
 		std::fprintf(stderr, "SDL_Init failed: %s\n", SDL_GetError());
@@ -150,8 +152,8 @@ int main() {
 	}
 
 	if(!SDL_GL_SetAttribute(SDL_GL_CONTEXT_PROFILE_MASK, SDL_GL_CONTEXT_PROFILE_CORE) ||
-		!SDL_GL_SetAttribute(SDL_GL_CONTEXT_MAJOR_VERSION, 3) ||
-		!SDL_GL_SetAttribute(SDL_GL_CONTEXT_MINOR_VERSION, 3) ||
+		!SDL_GL_SetAttribute(SDL_GL_CONTEXT_MAJOR_VERSION, 4) ||
+		!SDL_GL_SetAttribute(SDL_GL_CONTEXT_MINOR_VERSION, 0) ||
 		!SDL_GL_SetAttribute(SDL_GL_DOUBLEBUFFER, 1) ||
 		!SDL_GL_SetAttribute(SDL_GL_DEPTH_SIZE, 24)) {
 		std::fprintf(stderr, "SDL_GL_SetAttribute failed: %s\n", SDL_GetError());
@@ -159,7 +161,8 @@ int main() {
 	}
 
 	managed_ptr<SDL_Window*, SDL_DestroyWindow> window(
-		SDL_CreateWindow("Voxel Engine", 1280, 720, SDL_WINDOW_OPENGL | SDL_WINDOW_RESIZABLE));
+		SDL_CreateWindow("Voxel Engine", renderBenchmark ? 1920 : 1280, renderBenchmark ? 1080 : 720,
+		                 SDL_WINDOW_OPENGL | (renderBenchmark ? SDL_WINDOW_HIDDEN : SDL_WINDOW_RESIZABLE)));
 	if(!window) {
 		std::fprintf(stderr, "SDL_CreateWindow failed: %s\n", SDL_GetError());
 		quit(1);
@@ -172,7 +175,11 @@ int main() {
 		quit(1);
 	}
 
-	if(!SDL_GL_SetSwapInterval(1)) {
+	if(!SDL_GL_SetSwapInterval(renderBenchmark ? 0 : 1)) {
+		if(renderBenchmark) {
+			std::fprintf(stderr, "Benchmark requires disabling vsync: %s\n", SDL_GetError());
+			return 1;
+		}
 		std::fprintf(stderr, "Warning: could not enable VSync: %s\n", SDL_GetError());
 	}
 
@@ -322,12 +329,45 @@ int main() {
 	ctx.selectedSkinPath = defaultSkinPath;
 	ctx.selectedSkinName = "Debug";
 	SDL_GetWindowSize(ctx.window, &ctx.windowedWidth, &ctx.windowedHeight);
-	ApplyWindowMode(ctx, WindowMode::WINDOWED_FULLSCREEN);
+	if(!renderBenchmark) ApplyWindowMode(ctx, WindowMode::WINDOWED_FULLSCREEN);
 
 	// init handlers
 	WorldSession worldSession;
 	MenuSession  menuSession;
 	ctx.menuSession = &menuSession;
+
+	if(renderBenchmark) {
+		int pixelWidth = 0, pixelHeight = 0;
+		if(!SDL_GetWindowSizeInPixels(window.get(), &pixelWidth, &pixelHeight) ||
+		   pixelWidth != 1920 || pixelHeight != 1080) {
+			std::fprintf(stderr, "Benchmark requires a 1920x1080 drawable, got %dx%d.\n",
+			             pixelWidth, pixelHeight);
+			return 1;
+		}
+		TerrainGen::Params params;
+		params.seed = 12345;
+		params.structuresDir = (std::filesystem::path(blocksDataPath).parent_path() / "structures").string();
+		TerrainGen::Generate(grid, blockRegistry, &biomeRegistry, params);
+		TerrainGen::GenerateFluids(fluidGrid, grid, blockRegistry, fluidRegistry, &biomeRegistry, params);
+		WorldFile::Header header;
+		header.seed = params.seed;
+		worldSession.Enter(ctx, header, "benchmark-unsaved.world", false);
+		ctx.gameState = GameState::PLAYING;
+		for(int x = 0; x < 8; ++x) {
+			for(int z = 0; z < 8; ++z) {
+				PointLight light;
+				light.position = {static_cast<float>(x * 4 - 14),
+				                  static_cast<float>(TerrainGen::SampleSurfaceY(
+				                      static_cast<float>(x * 4 - 14), static_cast<float>(z * 4 - 14), params) + 3),
+				                  static_cast<float>(z * 4 - 14)};
+				light.castsShadows = true;
+				worldSession.lighting.Add(light);
+			}
+		}
+		std::fprintf(stderr, "Benchmark: 1920x1080, seed 12345, %dx%d world, 64 shadowed lights, GPU: %s\n",
+		             params.worldWidth, params.worldDepth,
+		             reinterpret_cast<const char*>(glGetString(GL_RENDERER)));
+	}
 
 	// main loop
 	Uint64 previousCounter = SDL_GetPerformanceCounter();
@@ -336,8 +376,13 @@ int main() {
 	int displayedFps = 0;
 	int winWidth = 0;
 	int winHeight = 0;
+	constexpr int benchmarkWarmupFrames = 120;
+	constexpr int benchmarkSampleFrames = 60;
+	int benchmarkFrames = 0;
+	std::vector<double> benchmarkTimes;
 
 	while(true) {
+		const Uint64 benchmarkStart = renderBenchmark ? SDL_GetPerformanceCounter() : 0;
 		// fps calculation
 		const Uint64 counter = SDL_GetPerformanceCounter();
 		const double dt      = static_cast<double>(counter - previousCounter)
@@ -425,6 +470,22 @@ int main() {
 		}
 
 		SDL_GL_SwapWindow(window.get());
+		if(renderBenchmark) {
+			glFinish();
+			if(benchmarkFrames++ >= benchmarkWarmupFrames) {
+				benchmarkTimes.push_back(1000.0 * static_cast<double>(SDL_GetPerformanceCounter() - benchmarkStart) /
+				                         static_cast<double>(SDL_GetPerformanceFrequency()));
+			}
+			if(benchmarkTimes.size() == benchmarkSampleFrames) {
+				double totalMs = 0.0;
+				for(double ms : benchmarkTimes) totalMs += ms;
+				std::sort(benchmarkTimes.begin(), benchmarkTimes.end());
+				std::fprintf(stderr, "Benchmark result: %.1f FPS, mean %.2f ms, p95 %.2f ms (%d frames)\n",
+				             1000.0 * benchmarkSampleFrames / totalMs, totalMs / benchmarkSampleFrames,
+				             benchmarkTimes[56], benchmarkSampleFrames);
+				goto stop_mainloop;
+			}
+		}
 	}
 
 stop_mainloop:

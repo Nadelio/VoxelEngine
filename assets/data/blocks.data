@@ -17,6 +17,19 @@
 #   transparent : <bool>, # omit faces between neighboring transparent blocks
 #   model : tag[cube|x|cross|hash|billboard|model],
 #   custom_model : "<path>", # glTF/GLB mesh path for model tags, authored in block-sized units around the origin
+#   # face coordinates can also be in texture : { ... } and model can be replaced with
+#   # model : { type : tag[model], custom_model : "blocks/example.gltf" }.
+#   # model paths are relative to assets/models. Nested texture objects
+#   # may contain custom_texture and material emission_texture, metallic_texture,
+#   # and roughness_texture paths relative to assets/textures
+#   # Material maps are grayscale and must match the color atlas dimensions and UV layout.
+#   # Emission brightens the surface, emits_light explicitly creates a light. Metallic and
+#   # roughness control direct highlights; missing maps default to emission 0,
+#   # metallic 0, and roughness 1.
+#   # emits_light: { position: float[0.0, 0.25, 0.0], color: float[1.0, 0.65, 0.3],
+#   #                intensity: 0.9..1.1, range: 7.0..8.0, flicker_period: 1.5 },
+#   # Position is relative to the block center in model units; color defaults to white.
+#   # Ranges may be fixed numbers. Without flicker_period their midpoints stay constant.
 #   growth : { interval : <seconds>, replacement : <block tag, name, or ID>, biome : tag[...] },
 #     # presence enables growth, OAK_TREE creates a trunk/canopy, other replacements swap this block
 #   layers : {

@@ -10,6 +10,7 @@
 #include "AtlasTexture.hpp"
 
 struct BlockData;
+struct BlockModelVertex;
 
 enum class CubeFace : int {
     Front = 0,
@@ -37,7 +38,8 @@ public:
 
     bool Initialize();
     void SetFaceTiles(const AtlasTexture& atlas, const FaceTileMap& faceTiles);
-    bool SetBlockModel(const BlockData& block, const AtlasTexture& atlas);
+    bool SetBlockModel(const BlockData& block, const AtlasTexture& atlas,
+                       const std::vector<BlockModelVertex>* pose = nullptr);
 
     // faceMask: bits 0-5 correspond to CubeFace enum values. A set bit means that face is drawn.
     // Default is 0x3F (all six faces visible).

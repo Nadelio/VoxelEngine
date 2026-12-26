@@ -2,7 +2,9 @@
 #include "MenuSession.hpp"
 
 #include <cstdio>
+#include <cmath>
 #include <filesystem>
+#include <stdexcept>
 #include <vector>
 
 #include <SDL3/SDL.h>
@@ -93,9 +95,11 @@ bool WorldSession::EnsureShadowResources() {
 
 glm::mat4 WorldSession::BuildLightSpaceMatrix(const AppContext& ctx) const {
 	const glm::vec3 focus = ctx.player->position + glm::vec3(0.0f, 4.0f, 0.0f);
-	const glm::vec3 lightDir = glm::normalize(glm::vec3(-0.45f, -1.0f, -0.30f));
+	const glm::vec3 lightDir = -lighting.Environment().sunDirection;
 	const glm::vec3 lightPos = focus - lightDir * 42.0f;
-	const glm::mat4 lightView = glm::lookAt(lightPos, focus, glm::vec3(0.0f, 1.0f, 0.0f));
+	const glm::vec3 lightUp = std::abs(lightDir.y) > 0.99f
+		? glm::vec3(0.0f, 0.0f, 1.0f) : glm::vec3(0.0f, 1.0f, 0.0f);
+	const glm::mat4 lightView = glm::lookAt(lightPos, focus, lightUp);
 	const glm::mat4 lightProj = glm::ortho(-30.0f, 30.0f, -30.0f, 30.0f, 1.0f, 96.0f);
 	glm::mat4 lightSpace = lightProj * lightView;
 
@@ -123,25 +127,30 @@ void WorldSession::RenderShadowPass(const AppContext& ctx, const glm::mat4& ligh
 	glEnable(GL_POLYGON_OFFSET_FILL);
 	glPolygonOffset(1.1f, 2.0f);
 
-	ctx.grid->DrawShadowMap(shadowShader_, *ctx.blockAtlas, lightSpaceMatrix);
-	if(!ctx.physics->GetFallingBlocks().empty()) {
-		std::vector<Grid::FloatBlock> fallingVisual;
-		fallingVisual.reserve(ctx.physics->GetFallingBlocks().size());
-		for(const Physics::FallingBlock& fb : ctx.physics->GetFallingBlocks()) {
-			fallingVisual.push_back({fb.pos, fb.blockID, fb.layers});
-		}
-		ctx.grid->DrawFloatBlocksShadow(fallingVisual, shadowShader_, lightSpaceMatrix);
-	}
-	if(ctx.gameState == GameState::PLAYING) {
-		Physics::Entity shadowPlayer = *ctx.player;
-		shadowPlayer.position.y += 0.08f;
-		playerModel_.DrawShadow(shadowSkinShader_, lightSpaceMatrix, shadowPlayer, ctx.camera->Forward(), !thirdPersonView);
-	}
+	DrawShadowGeometry(ctx, lightSpaceMatrix);
 
 	glDisable(GL_POLYGON_OFFSET_FILL);
 	glCullFace(GL_BACK);
 	wglBindFramebuffer(GL_FRAMEBUFFER, 0);
 	glViewport(0, 0, winW, winH);
+}
+
+void WorldSession::DrawShadowGeometry(const AppContext& ctx, const glm::mat4& lightSpaceMatrix) {
+	DrawStaticShadowGeometry(ctx, lightSpaceMatrix);
+	DrawDynamicShadowGeometry(ctx, lightSpaceMatrix);
+}
+
+void WorldSession::DrawStaticShadowGeometry(const AppContext& ctx, const glm::mat4& lightSpaceMatrix) {
+	ctx.grid->DrawShadowMap(shadowShader_, *ctx.blockAtlas, lightSpaceMatrix);
+}
+
+void WorldSession::DrawDynamicShadowGeometry(const AppContext& ctx, const glm::mat4& lightSpaceMatrix) {
+	if(!fallingVisual_.empty()) {
+		ctx.grid->DrawFloatBlocksShadow(fallingVisual_, shadowShader_, *ctx.blockAtlas, lightSpaceMatrix);
+	}
+	if(ctx.gameState == GameState::PLAYING) {
+		playerModel_.DrawShadow(shadowSkinShader_, lightSpaceMatrix);
+	}
 }
 
 void WorldSession::UpdateFluidState(AppContext& ctx, bool sprinting) {
@@ -224,7 +233,11 @@ void WorldSession::StepTemperatureTransforms(double dt, AppContext& ctx) {
 	iceThawCredits_ = std::move(nextThawCredits);
 }
 
-void WorldSession::Enter(AppContext& ctx, const WorldFile::Header& header, const std::string& savePath) {
+void WorldSession::Enter(AppContext& ctx, const WorldFile::Header& header, const std::string& savePath,
+                         bool captureMouse) {
+	lighting.Clear();
+	blockLighting_.Clear();
+	followingLight_ = 0;
 	ctx.currentSeed        = header.seed;
 	ctx.currentWorldHeader = header;
 	temperatureTickAccum_ = 0.0;
@@ -343,12 +356,14 @@ void WorldSession::Enter(AppContext& ctx, const WorldFile::Header& header, const
 	isFlying       = false;
 	lastSpaceTapMs = 0;
 
-	if(!SDL_SetWindowRelativeMouseMode(ctx.window, true)) {
+	if(captureMouse && !SDL_SetWindowRelativeMouseMode(ctx.window, true)) {
 		std::fprintf(stderr, "Warning: could not enable relative mouse mode: %s\n", SDL_GetError());
 	}
 }
 
 void WorldSession::ProcessEvent(const SDL_Event& event, AppContext& ctx) {
+	if(event.type == SDL_EVENT_WINDOW_FOCUS_LOST || ctx.gameState != GameState::PLAYING)
+		handModel_.CancelAnimationInput();
 	if(ctx.gameState != GameState::PLAYING && ctx.gameState != GameState::PAUSE_MENU) return;
 
 	if(event.type == SDL_EVENT_KEY_DOWN && ctx.gameState == GameState::PLAYING) {
@@ -363,6 +378,7 @@ void WorldSession::ProcessEvent(const SDL_Event& event, AppContext& ctx) {
 			return;
 		}
 		if(nonRepeat && ChordPressed(sc, kbState, ctx.keybinds->open_cli)) {
+			handModel_.CancelAnimationInput();
 			debugCli_.Open(ctx);
 			return;
 		}
@@ -394,25 +410,34 @@ void WorldSession::ProcessEvent(const SDL_Event& event, AppContext& ctx) {
 			} else {
 				std::fprintf(stderr, "Warning: hot-reload failed for '%s'\n", ctx.physicsConstantsPath.c_str());
 			}
-			// Hot-reload blocks
+			// Blocks and fluids must be reloaded together because fluid IDs depend on the block count.
 			BlockRegistry reloadedBlocks;
-			if(LoadBlocks(ctx.blocksDataPath, ctx.blockAtlas, reloadedBlocks)) {
-				*ctx.blockRegistry = std::move(reloadedBlocks);
-				ctx.grid->RebuildUpdatingBlocks();
-				ctx.grid->RebuildVisibility();
-				std::fprintf(stderr, "Hot-reloaded blocks.data\n");
-			} else {
+			FluidRegistry reloadedFluids;
+			if(!LoadBlocks(ctx.blocksDataPath, ctx.blockAtlas, reloadedBlocks)) {
 				std::fprintf(stderr, "Warning: hot-reload failed for '%s'\n", ctx.blocksDataPath.c_str());
-			}
-			// Hot-reload fluids
-			ctx.fluidRegistry->Clear();
-			if(LoadFluids(ctx.fluidsDataPath, ctx.blockAtlas, *ctx.fluidRegistry,
-						  ctx.blockRegistry->AbsoluteIDCount())) {
-				ctx.fluidGrid->SetRegistry(ctx.fluidRegistry);
-				ctx.fluidGrid->MarkAllDirty();
-				std::fprintf(stderr, "Hot-reloaded fluids.data\n");
-			} else {
+			} else if(reloadedBlocks.AbsoluteIDCount() != ctx.blockRegistry->AbsoluteIDCount() ||
+			          reloadedBlocks.AbsoluteIDCount() != ctx.fluidRegistry->IDOffset()) {
+				std::fprintf(stderr, "Warning: block ID count changed; restart before reloading registries.\n");
+			} else if(!LoadFluids(ctx.fluidsDataPath, ctx.blockAtlas, reloadedFluids,
+			                      reloadedBlocks.AbsoluteIDCount())) {
 				std::fprintf(stderr, "Warning: hot-reload failed for '%s'\n", ctx.fluidsDataPath.c_str());
+			} else {
+				bool validFluids = true;
+				ctx.fluidGrid->VisitFluids([&](glm::ivec3, uint32_t id, uint8_t, bool) {
+					if(!reloadedFluids.Get(id)) validFluids = false;
+				});
+				if(!validFluids) {
+					std::fprintf(stderr, "Warning: hot-reload would remove fluids present in the world.\n");
+				} else {
+					handModel_.ClearBlock();
+					*ctx.blockRegistry = std::move(reloadedBlocks);
+					*ctx.fluidRegistry = std::move(reloadedFluids);
+					ctx.grid->SetRegistry(ctx.blockRegistry);
+					ctx.grid->RebuildVisibility();
+					ctx.fluidGrid->SetRegistry(ctx.fluidRegistry);
+					ctx.fluidGrid->MarkAllDirty();
+					std::fprintf(stderr, "Hot-reloaded block and fluid registries\n");
+				}
 			}
 			// Hot-reload keybinds
 			Keybinds reloadedKeybinds;
@@ -459,7 +484,8 @@ void WorldSession::ProcessEvent(const SDL_Event& event, AppContext& ctx) {
 				}
 			} else {
 				WorldFile::Header wfh;
-				if(WorldFile::Load(ctx.worldSavePath, wfh, *ctx.grid, *ctx.fluidGrid)) {
+				if(WorldFile::Load(ctx.worldSavePath, wfh, *ctx.grid, *ctx.fluidGrid,
+				                   ctx.currentWorldHeader.legacyFluidOffset)) {
 					ctx.currentWorldHeader = wfh;
 					ctx.grid->RebuildVisibility();
 					std::fprintf(stderr, "World loaded from: %s (seed %lld)\n", ctx.worldSavePath.c_str(), (long long)wfh.seed);
@@ -494,9 +520,15 @@ void WorldSession::ProcessEvent(const SDL_Event& event, AppContext& ctx) {
 	}
 
 	if(ctx.gameState == GameState::PLAYING) {
+		if(event.type == SDL_EVENT_MOUSE_BUTTON_UP) {
+			if(event.button.button == SDL_BUTTON_LEFT) handModel_.SetAnimationButton(true, false);
+			else if(event.button.button == SDL_BUTTON_RIGHT) handModel_.SetAnimationButton(false, false);
+		}
 		if(debugCli_.isOpen) return;
 
 		if(event.type == SDL_EVENT_MOUSE_BUTTON_DOWN) {
+			if(event.button.button == SDL_BUTTON_LEFT) handModel_.SetAnimationButton(true, true);
+			else if(event.button.button == SDL_BUTTON_RIGHT) handModel_.SetAnimationButton(false, true);
 			// face neighbour offsets: 0=+X, 1=-X, 2=+Y, 3=-Y, 4=+Z, 5=-Z
 			constexpr glm::ivec3 kFaceOffset[6] = {
 				{ 1,  0,  0}, {-1,  0,  0},
@@ -732,10 +764,32 @@ bool WorldSession::Frame(double dt, int displayedFps, int winW, int winH, AppCon
 		ctx.camera->position = ctx.player->position;
 	}
 
+	if(ctx.gameState != GameState::PLAYING || debugCli_.isOpen)
+		handModel_.CancelAnimationInput();
+	ctx.grid->UpdateBlockAnimations(static_cast<float>(dt));
 	handModel_.Update(static_cast<float>(dt));
 
 	const bool sprinting = isSprinting_;
 	playerModel_.UpdateAnimation(*ctx.player, static_cast<float>(dt), sprinting);
+	const auto& fallingBlocks = ctx.physics->GetFallingBlocks();
+	bool fallingChanged = fallingVisual_.size() != fallingBlocks.size();
+	for(std::size_t i = 0; !fallingChanged && i < fallingBlocks.size(); ++i) {
+		fallingChanged = fallingVisual_[i].pos != fallingBlocks[i].pos ||
+		                 fallingVisual_[i].blockID != fallingBlocks[i].blockID ||
+		                 fallingVisual_[i].layers != fallingBlocks[i].layers;
+	}
+	if(fallingChanged) {
+		++fallingShadowRevision_;
+		fallingVisual_.clear();
+		fallingVisual_.reserve(fallingBlocks.size());
+		for(const Physics::FallingBlock& fb : fallingBlocks)
+			fallingVisual_.push_back({fb.pos, fb.blockID, fb.layers});
+	}
+	if(ctx.gameState == GameState::PLAYING) {
+		Physics::Entity shadowPlayer = *ctx.player;
+		shadowPlayer.position.y += 0.08f;
+		playerModel_.PrepareShadow(shadowPlayer, ctx.camera->Forward(), !thirdPersonView);
+	}
 
 	if (ctx.hotbar->SlotHasBlock(ctx.hotbar->SelectedSlot())) {
 		const uint32_t heldID = ctx.hotbar->CurrentBlockID();
@@ -779,20 +833,58 @@ bool WorldSession::Frame(double dt, int displayedFps, int winW, int winH, AppCon
 
 	const glm::mat4 lightSpaceMatrix = BuildLightSpaceMatrix(ctx);
 	RenderShadowPass(ctx, lightSpaceMatrix, winW, winH);
+	if(followingLight_ != 0) {
+		PointLight light = lighting.Get(followingLight_);
+		light.position = ctx.player->position;
+		lighting.Update(followingLight_, light);
+	}
+	const glm::vec3 viewPosition = glm::vec3(glm::inverse(view)[3]);
+	std::vector<BlockLighting::MovingBlock> movingLights;
+	movingLights.reserve(fallingVisual_.size());
+	for(const Grid::FloatBlock& block : fallingVisual_)
+		movingLights.push_back({block.blockID, glm::translate(glm::mat4(1.0f), block.pos)});
+	std::optional<BlockLighting::MovingBlock> heldLight;
+	if(const BlockData* block = handModel_.HeldBlock(); block && block->emitsLight)
+		heldLight = BlockLighting::MovingBlock{block->blockID, handModel_.HeldLightWorldModel(ctx.camera->View())};
+	blockLighting_.Update(*ctx.grid, *ctx.blockRegistry, movingLights, heldLight, dt);
+	const LightingFrame lightFrame = blockLighting_.BuildFrame(lighting, viewPosition);
+	std::vector<glm::ivec3> skyTargets;
+	const auto addSkyTarget = [&](glm::vec3 pos) {
+		const glm::ivec3 center = Skylight::ChunkCoord(glm::ivec3(glm::floor(pos + 0.5f)));
+		skyTargets.push_back(center);
+	};
+	addSkyTarget(ctx.player->position);
+	for (const Grid::FloatBlock& block : fallingVisual_) addSkyTarget(block.pos);
+	if (ctx.fluidGrid)
+		ctx.fluidGrid->VisitFluidChunks([&](glm::ivec3 coord) { skyTargets.push_back(coord); });
+	if (skylight_.Update(*ctx.grid, *ctx.blockAtlas, skyTargets)) {
+		skylight_.Upload();
+	}
+	lightingRenderer_.SetSkylight(skylight_.PageTexture(), skylight_.LightTexture());
+	if(!lightFrame.points.empty()) {
+		bool needsShadows = false;
+		for(const LightEntry& entry : lightFrame.points)
+			needsShadows |= entry.light.castsShadows;
+		if(needsShadows && (shadowShader_.Program() == 0 || shadowSkinShader_.Program() == 0))
+			throw std::runtime_error("Movable-light shadows require loaded shadow shaders.");
+		lightingRenderer_.RenderCachedShadows(lightFrame,
+			{ctx.grid->Revision(), ctx.blockRegistry->Revision(), ctx.blockAtlas->Revision(),
+			 ctx.grid->AnimationShadowRevision()},
+			{playerModel_.ShadowRevision(), fallingShadowRevision_, ctx.gameState == GameState::PLAYING},
+			[&](const glm::mat4& matrix) { DrawStaticShadowGeometry(ctx, matrix); },
+			[&](const glm::mat4& matrix) { DrawDynamicShadowGeometry(ctx, matrix); },
+			[&](const PointLight& light) {
+				return !fallingVisual_.empty() ||
+				       (ctx.gameState == GameState::PLAYING &&
+				        playerModel_.ShadowMayIntersect(light.position,
+				            light.shadowRange > 0.0f ? light.shadowRange : light.range));
+			});
+	}
 	wglActiveTexture(GL_TEXTURE1);
 	glBindTexture(GL_TEXTURE_2D, shadowDepthTexture_);
 	wglActiveTexture(GL_TEXTURE0);
 
-	const glm::vec3 sunDir = glm::normalize(glm::vec3(0.45f, 1.0f, 0.30f));
-
-	ctx.defaultShader->Use();
-	ctx.defaultShader->SetVec3("uSunDirection", sunDir.x, sunDir.y, sunDir.z);
-	ctx.defaultShader->SetVec3("uSunColor", 0.95f, 0.93f, 0.90f);
-	ctx.defaultShader->SetVec3("uAmbientColor", 0.36f, 0.39f, 0.44f);
-	ctx.defaultShader->SetVec3("uPointLightPos", 0.0f, 0.0f, 0.0f);
-	ctx.defaultShader->SetVec3("uPointLightColor", 0.0f, 0.0f, 0.0f);
-	ctx.defaultShader->SetFloat("uPointLightRange", 1.0f);
-	ctx.defaultShader->SetFloat("uPointLightIntensity", 0.0f);
+	lightingRenderer_.Apply(*ctx.defaultShader, lightFrame);
 
 	// Draw the third-person model before transparent fluids so submerged
 	// geometry is visibly covered by the fluid surface.
@@ -809,19 +901,18 @@ bool WorldSession::Frame(double dt, int displayedFps, int winW, int winH, AppCon
 			lightSpaceMatrix,
 			*ctx.player,
 			ctx.camera->Forward(),
-			false
+			false,
+			&lightingRenderer_,
+			&lightFrame
 		);
 	}
 
 	if(!(debugView && debugWireframeOnly)) {
 		TransparentRenderQueue transparentQueue;
-		ctx.grid->Draw(*ctx.defaultShader, *ctx.blockAtlas, proj, view, lightSpaceMatrix, &transparentQueue);
+		ctx.grid->Draw(*ctx.defaultShader, *ctx.blockAtlas, proj, view, lightSpaceMatrix, &transparentQueue,
+		               &lightingRenderer_, &lightFrame);
 
-		std::vector<Grid::FloatBlock> fallingVisual;
-		for(const Physics::FallingBlock& fb : ctx.physics->GetFallingBlocks()) {
-			fallingVisual.push_back({fb.pos, fb.blockID, fb.layers});
-		}
-		ctx.grid->DrawFloatBlocks(fallingVisual, *ctx.defaultShader, *ctx.blockAtlas, proj, view, lightSpaceMatrix);
+		ctx.grid->DrawFloatBlocks(fallingVisual_, *ctx.defaultShader, *ctx.blockAtlas, proj, view, lightSpaceMatrix);
 
 		if (ctx.fluidGrid && fluidShader_.Program() != 0) {
 			static int sFluidDbgFrames = 0;
@@ -829,14 +920,7 @@ bool WorldSession::Frame(double dt, int displayedFps, int winW, int winH, AppCon
 				std::fprintf(stderr, "[FluidDebug] Player pos: (%.2f, %.2f, %.2f) | proj far=200\n",
 					ctx.player->position.x, ctx.player->position.y, ctx.player->position.z);
 			}
-			fluidShader_.Use();
-			fluidShader_.SetVec3("uSunDirection", sunDir.x, sunDir.y, sunDir.z);
-			fluidShader_.SetVec3("uSunColor", 0.95f, 0.93f, 0.90f);
-			fluidShader_.SetVec3("uAmbientColor", 0.36f, 0.39f, 0.44f);
-			fluidShader_.SetVec3("uPointLightPos", 0.0f, 0.0f, 0.0f);
-			fluidShader_.SetVec3("uPointLightColor", 0.0f, 0.0f, 0.0f);
-			fluidShader_.SetFloat("uPointLightRange", 1.0f);
-			fluidShader_.SetFloat("uPointLightIntensity", 0.0f);
+			lightingRenderer_.Apply(fluidShader_, lightFrame);
 			fluidShader_.SetFloat("uFluidAlpha", 0.82f);
 			fluidShader_.SetInt("uShadowMap", 1);
 			ctx.fluidGrid->Draw(fluidShader_, *ctx.blockAtlas, proj, view, lightSpaceMatrix,
@@ -850,7 +934,8 @@ bool WorldSession::Frame(double dt, int displayedFps, int winW, int winH, AppCon
 	// Draw first-person hand model
 	if (ctx.gameState == GameState::PLAYING && showGameplayUi && !thirdPersonView) {
 		glClear(GL_DEPTH_BUFFER_BIT);
-		handModel_.Draw(*ctx.defaultShader, skinShader_, *ctx.blockAtlas, winW, winH);
+		handModel_.Draw(*ctx.defaultShader, skinShader_, *ctx.blockAtlas, winW, winH,
+		                ctx.camera->View(), &lightingRenderer_, &lightFrame, lightSpaceMatrix);
 	}
 
 	glClear(GL_DEPTH_BUFFER_BIT);
@@ -957,6 +1042,7 @@ bool WorldSession::Frame(double dt, int displayedFps, int winW, int winH, AppCon
 		bool wantSaveQuit = false;
 		bool wantSettings = false;
 		DrawPauseMenu(wantSaveQuit, wantResume, wantSettings, winW, winH);
+		DrawLightingEditor(ctx, winW);
 
 		if(wantResume) {
 			ctx.gameState = GameState::PLAYING;
@@ -997,4 +1083,43 @@ bool WorldSession::Frame(double dt, int displayedFps, int winW, int winH, AppCon
 	debugCli_.Draw(winW, winH, ctx);
 	ctx.debugOverlay->Render();
 	return returnedToMenu;
+}
+
+void WorldSession::DrawLightingEditor(const AppContext& ctx, int winW) {
+	ImGui::SetNextWindowPos(ImVec2(static_cast<float>(winW) - 370.0f, 20.0f), ImGuiCond_FirstUseEver);
+	ImGui::SetNextWindowSize(ImVec2(350.0f, 440.0f), ImGuiCond_FirstUseEver);
+	if(ImGui::Begin("Lighting")) {
+		ImGui::TextWrapped("Session lights (not saved). Block emitters illuminate the world; the nearest 16 cast shadows.");
+		if(ImGui::Button("Add light at player")) {
+			PointLight light;
+			light.position = ctx.player->position;
+			lighting.Add(light);
+		}
+		LightId remove = 0;
+		for(const LightEntry& entry : lighting.Lights()) {
+			const std::string label = "Light " + std::to_string(entry.id);
+			ImGui::PushID(label.c_str());
+			if(ImGui::TreeNode(label.c_str())) {
+				PointLight light = entry.light;
+				bool changed = ImGui::Checkbox("Enabled", &light.enabled);
+				changed |= ImGui::Checkbox("Cast shadows", &light.castsShadows);
+				bool follow = followingLight_ == entry.id;
+				if(ImGui::Checkbox("Follow player", &follow))
+					followingLight_ = follow ? entry.id : 0;
+				changed |= ImGui::DragFloat3("Position", &light.position.x, 0.1f);
+				changed |= ImGui::ColorEdit3("Color", &light.color.x);
+				changed |= ImGui::DragFloat("Intensity", &light.intensity, 0.05f, 0.0f, 10.0f, "%.2f", ImGuiSliderFlags_AlwaysClamp);
+				changed |= ImGui::DragFloat("Range", &light.range, 0.1f, 0.1f, 100.0f, "%.2f", ImGuiSliderFlags_AlwaysClamp);
+				if(changed) lighting.Update(entry.id, light);
+				if(ImGui::Button("Remove")) remove = entry.id;
+				ImGui::TreePop();
+			}
+			ImGui::PopID();
+		}
+		if(remove != 0) {
+			lighting.Remove(remove);
+			if(followingLight_ == remove) followingLight_ = 0;
+		}
+	}
+	ImGui::End();
 }

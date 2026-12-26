@@ -11,6 +11,9 @@
 
 # schema files always have the `rules : {}` object and `schema_tag : ...`
 # to use a specific schema for a .data file, either add `$<schema_tag>` to the beginning of the file, or name the file following this format: `*.<schema_tag>.data`
+#
+# The block example below shows the nested format. The engine also accepts its
+# legacy flat face fields and a model tag with a top-level custom_model path.
 
 schema_tag : example
 rules : {
@@ -18,12 +21,24 @@ rules : {
         id: int
         name: str
         gravity: bool = false
-        front: [int: (2, 2)]
-        back: [int: (2, 2)]
-        left: [int: (2, 2)]
-        right: [int: (2, 2)]
-        top: [int: (2, 2)]
-        bottom: [int: (2, 2)]
+        texture: {
+            front: [int: (2, 2)]
+            back: [int: (2, 2)]
+            left: [int: (2, 2)]
+            right: [int: (2, 2)]
+            top: [int: (2, 2)]
+            bottom: [int: (2, 2)]
+            custom_texture: str = ""
+            material: {
+                emission_texture: str = ""
+                metallic_texture: str = ""
+                roughness_texture: str = ""
+            }
+        }
+        model: {
+            type: tag
+            custom_model: str = ""
+        }
         temp: range<float> = -1.0..1.0
         elevation: range<int> = 0..512
         depth: range<int> = 0..512

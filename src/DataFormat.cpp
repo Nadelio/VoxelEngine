@@ -1,9 +1,13 @@
 #include "DataFormat.hpp"
 
 #include <cassert>
+#include <algorithm>
 #include <cctype>
 #include <cstddef>
+#include <filesystem>
 #include <fstream>
+#include <iterator>
+#include <set>
 #include <sstream>
 #include <stdexcept>
 #include <string>
@@ -454,5 +458,311 @@ namespace DataFormat {
         std::ostringstream ss;
         ss << f.rdbuf();
         return ParseString(ss.str(), errorMsg);
+    }
+
+    namespace {
+        using Entry = std::pair<std::string, std::shared_ptr<Value>>;
+
+        bool SameScalar(const Value& a, const Value& b) {
+            if (a.IsInt() && b.IsInt()) return a.AsInt() == b.AsInt();
+            if (a.IsString() && b.IsString()) return a.AsString() == b.AsString();
+            if (a.IsTag() && b.IsTag()) return a.AsTag().name == b.AsTag().name;
+            return false;
+        }
+
+        bool SameInteractionTarget(const Value& a, const Value& b) {
+            if (SameScalar(a, b)) return true;
+            if (a.IsInt() && b.IsString()) return std::to_string(a.AsInt()) == b.AsString();
+            if (a.IsString() && b.IsInt()) return a.AsString() == std::to_string(b.AsInt());
+            return false;
+        }
+
+        const Value* InteractionTarget(const Object& object, std::string& kind) {
+            const Value* target = nullptr;
+            for (const char* name : {"fluid", "block", "group"}) {
+                if (const Value* candidate = object.Get(name)) {
+                    if (target) return nullptr;
+                    target = candidate;
+                    kind = name;
+                }
+            }
+            return target;
+        }
+
+        Object MergeObject(const Object& base, const Object& overlay, bool fluidRoot) {
+            Object result = base;
+            std::set<std::string> replaced;
+            for (const auto& overlayEntry : overlay.entries) {
+                const std::string& key = overlayEntry.first;
+                const std::shared_ptr<Value>& value = overlayEntry.second;
+                if (fluidRoot && key == "entry" && value && value->IsObject()) {
+                    std::string targetKind;
+                    const Value* target = InteractionTarget(value->AsObject(), targetKind);
+                    auto match = result.entries.end();
+                    if (target) {
+                        match = std::find_if(result.entries.begin(), result.entries.end(),
+                            [&](const Entry& entry) {
+                                if (entry.first != key || !entry.second || !entry.second->IsObject())
+                                    return false;
+                                std::string existingKind;
+                                const Value* existing = InteractionTarget(entry.second->AsObject(), existingKind);
+                                return existing && existingKind == targetKind && SameInteractionTarget(*existing, *target);
+                            });
+                    }
+                    if (match == result.entries.end()) {
+                        result.entries.push_back({key, value});
+                    } else {
+                        match->second = std::make_shared<Value>(
+                            MergeObject(match->second->AsObject(), value->AsObject(), false));
+                        result.entries.erase(std::remove_if(std::next(match), result.entries.end(),
+                            [&](const Entry& entry) {
+                                if (entry.first != key || !entry.second || !entry.second->IsObject())
+                                    return false;
+                                std::string existingKind;
+                                const Value* existing = InteractionTarget(entry.second->AsObject(), existingKind);
+                                return existing && existingKind == targetKind &&
+                                       SameInteractionTarget(*existing, *target);
+                            }), result.entries.end());
+                    }
+                    continue;
+                }
+                auto it = std::find_if(result.entries.begin(), result.entries.end(),
+                    [&](const Entry& entry) { return entry.first == key; });
+                if (it == result.entries.end()) {
+                    result.entries.push_back({key, value});
+                } else if (replaced.insert(key).second) {
+                    if (it->second && value && it->second->IsObject() && value->IsObject()) {
+                        it->second = std::make_shared<Value>(
+                            MergeObject(it->second->AsObject(), value->AsObject(), false));
+                    } else {
+                        it->second = value;
+                    }
+                    const auto first = it;
+                    result.entries.erase(std::remove_if(std::next(first), result.entries.end(),
+                        [&](const Entry& entry) { return entry.first == key; }), result.entries.end());
+                } else {
+                    result.entries.push_back({key, value});
+                }
+            }
+            return result;
+        }
+
+        void SetField(Object& object, const std::string& key, const std::shared_ptr<Value>& value) {
+            for (auto& entry : object.entries) {
+                if (entry.first == key) {
+                    entry.second = value;
+                    return;
+                }
+            }
+            object.entries.push_back({key, value});
+        }
+
+        void NormalizeFaces(Object& object, const char* field, bool nestedFirst) {
+            const Value* texture = object.Get(field);
+            if (texture && !texture->IsObject()) return;
+            Object fields = texture ? texture->AsObject() : Object{};
+            bool moved = false;
+            for (const char* face : {"front", "back", "left", "right", "top", "bottom"}) {
+                auto it = std::find_if(object.entries.begin(), object.entries.end(),
+                    [&](const Entry& entry) { return entry.first == face; });
+                if (it == object.entries.end()) continue;
+                if (!nestedFirst || !fields.Get(face)) SetField(fields, face, it->second);
+                object.entries.erase(it);
+                moved = true;
+            }
+            if (moved) SetField(object, field, std::make_shared<Value>(std::move(fields)));
+        }
+
+        void ResolveLegacyModel(Object& object, const std::filesystem::path& dataPath) {
+            const Value* model = object.Get("custom_model");
+            if (!model || !model->IsString() || model->AsString().empty()) return;
+            std::filesystem::path path(model->AsString());
+            if (path.is_relative()) {
+                if (!std::filesystem::exists(path)) path = dataPath.parent_path() / path;
+                path = std::filesystem::absolute(path).lexically_normal();
+                SetField(object, "custom_model", std::make_shared<Value>(path.string()));
+            }
+        }
+
+        void NormalizeBlockModel(Object& object, const std::filesystem::path& dataPath) {
+            const Value* model = object.Get("model");
+            const Value* custom = object.Get("custom_model");
+            if (model && model->IsObject()) return;
+            ResolveLegacyModel(object, dataPath);
+            custom = object.Get("custom_model");
+            Object fields;
+            if (model) {
+                auto it = std::find_if(object.entries.begin(), object.entries.end(),
+                    [](const Entry& entry) { return entry.first == "model"; });
+                SetField(fields, "type", it->second);
+            }
+            if (custom) {
+                auto it = std::find_if(object.entries.begin(), object.entries.end(),
+                    [](const Entry& entry) { return entry.first == "custom_model"; });
+                SetField(fields, "custom_model", it->second);
+                object.entries.erase(it);
+            }
+            if (!fields.entries.empty())
+                SetField(object, "model", std::make_shared<Value>(std::move(fields)));
+        }
+
+        void RemoveInheritedModelPath(Object& current, const Object& incoming) {
+            const Value* incomingModel = incoming.Get("model");
+            if (!incomingModel) return;
+            const Value* type = incomingModel;
+            const Value* custom = incoming.Get("custom_model");
+            if (incomingModel->IsObject()) {
+                type = incomingModel->AsObject().Get("type");
+                custom = incomingModel->AsObject().Get("custom_model");
+            }
+            if (!type || custom) return;
+            if (type->IsArray()) {
+                const auto& array = type->AsArray();
+                if (array.elemType != TypedArray::ElemType::Tag || array.elements.size() != 1 ||
+                    !array.elements[0]) return;
+                type = array.elements[0].get();
+            }
+            if (!type->IsTag()) return;
+            const std::string& tag = type->AsTag().name;
+            if (tag != "cube" && tag != "x" && tag != "cross" && tag != "x_plane" &&
+                tag != "hash" && tag != "hash_plane" && tag != "#" && tag != "billboard") return;
+            current.entries.erase(std::remove_if(current.entries.begin(), current.entries.end(),
+                [](const Entry& entry) { return entry.first == "custom_model"; }), current.entries.end());
+            if (const Value* model = current.Get("model"); model && model->IsObject()) {
+                Object fields = model->AsObject();
+                fields.entries.erase(std::remove_if(fields.entries.begin(), fields.entries.end(),
+                    [](const Entry& entry) { return entry.first == "custom_model"; }), fields.entries.end());
+                SetField(current, "model", std::make_shared<Value>(std::move(fields)));
+            }
+        }
+    }
+
+    std::optional<Document> ParseRegistryFile(const std::string& path,
+                                              const std::string& definition,
+                                              std::string* errorMsg) {
+        auto document = ParseFile(path, errorMsg);
+        if (!document) return std::nullopt;
+        const std::filesystem::path basePath = std::filesystem::absolute(path);
+        const std::filesystem::path folder = basePath.parent_path() / basePath.stem();
+        std::error_code ec;
+        const bool exists = std::filesystem::exists(folder, ec);
+        if (ec) {
+            if (errorMsg) *errorMsg = "cannot inspect registry directory '" + folder.string() + "': " + ec.message();
+            return std::nullopt;
+        }
+        if (!exists) return document;
+        if (!std::filesystem::is_directory(folder, ec) || ec) {
+            if (errorMsg) *errorMsg = "registry path is not a directory: " + folder.string();
+            return std::nullopt;
+        }
+
+        std::vector<std::filesystem::path> paths;
+        std::filesystem::recursive_directory_iterator it(folder, ec), end;
+        while (!ec && it != end) {
+            if (it->is_regular_file(ec) && it->path().extension() == ".data")
+                paths.push_back(it->path());
+            if (!ec) it.increment(ec);
+        }
+        if (ec) {
+            if (errorMsg) *errorMsg = "cannot read registry directory '" + folder.string() + "': " + ec.message();
+            return std::nullopt;
+        }
+        std::sort(paths.begin(), paths.end());
+        for (const auto& overridePath : paths) {
+            std::string error;
+            auto overlay = ParseFile(overridePath.string(), &error);
+            if (!overlay) {
+                if (errorMsg) *errorMsg = "cannot parse '" + overridePath.string() + "': " + error;
+                return std::nullopt;
+            }
+            for (const auto& overlayEntry : overlay->entries) {
+                const std::string& key = overlayEntry.first;
+                const Value& value = overlayEntry.second;
+                if ((key != definition && (key != "group" || definition == "biome")) || !value.IsObject()) {
+                    if (errorMsg) *errorMsg = "unexpected registry entry '" + key + "' in '" + overridePath.string() + "'";
+                    return std::nullopt;
+                }
+                const char* identityKey = key == "group" ? "name" : "id";
+                const Value* identity = value.AsObject().Get(identityKey);
+                if (!identity || (key == "biome" || key == "group"
+                    ? (!identity->IsString() || identity->AsString().empty())
+                    : (!identity->IsInt() || identity->AsInt() < 0 ||
+                       static_cast<uint64_t>(identity->AsInt()) > UINT32_MAX ||
+                       (key == "block" && static_cast<uint64_t>(identity->AsInt()) == UINT32_MAX)))) {
+                    if (errorMsg) *errorMsg = "missing or invalid " + std::string(identityKey) + " in '" + overridePath.string() + "'";
+                    return std::nullopt;
+                }
+                if (key == "fluid") {
+                    for (const auto& field : value.AsObject().entries) {
+                        if (field.first != "entry") continue;
+                        std::string targetKind;
+                        const Value* target = field.second && field.second->IsObject()
+                            ? InteractionTarget(field.second->AsObject(), targetKind) : nullptr;
+                        const bool validNumber = target && target->IsInt() && target->AsInt() >= 0 &&
+                            static_cast<uint64_t>(target->AsInt()) <= UINT32_MAX;
+                        if (!target || (targetKind == "group" ? !target->IsTag() :
+                            (!validNumber && !target->IsString()))) {
+                            if (errorMsg) *errorMsg = "invalid fluid interaction target in '" + overridePath.string() + "'";
+                            return std::nullopt;
+                        }
+                    }
+                }
+                auto match = std::find_if(document->entries.begin(), document->entries.end(),
+                    [&](const auto& existing) {
+                        if (existing.first != key || !existing.second.IsObject()) return false;
+                        const Value* other = existing.second.AsObject().Get(identityKey);
+                        return other && SameScalar(*identity, *other);
+                    });
+                Object incoming = value.AsObject();
+                if (key == "block") ResolveLegacyModel(incoming, overridePath);
+                if (match == document->entries.end()) {
+                    if (key != "group") {
+                        const Value* name = incoming.Get("name");
+                        const Value* gravity = incoming.Get("gravity");
+                        if (!name || !name->IsString() || name->AsString().empty() ||
+                            (key == "block" && (!gravity || !gravity->IsBool()))) {
+                            if (errorMsg) *errorMsg = "incomplete new " + key + " in '" + overridePath.string() + "'";
+                            return std::nullopt;
+                        }
+                        if (key == "block" || key == "fluid") {
+                            const Value* texture = incoming.Get(key == "block" ? "texture" : "texture_map");
+                            for (const char* face : {"front", "back", "left", "right", "top", "bottom"}) {
+                                const Value* tile = incoming.Get(face);
+                                if (!tile && texture && texture->IsObject()) tile = texture->AsObject().Get(face);
+                                if (!tile || !tile->IsArray() || tile->AsArray().elements.size() != 2 ||
+                                    !tile->AsArray().elements[0] || !tile->AsArray().elements[1] ||
+                                    !tile->AsArray().elements[0]->IsInt() || !tile->AsArray().elements[1]->IsInt()) {
+                                    if (errorMsg) *errorMsg = "invalid or missing texture face in '" + overridePath.string() + "'";
+                                    return std::nullopt;
+                                }
+                            }
+                        }
+                    }
+                    document->entries.emplace_back(key, Value(std::move(incoming)));
+                    continue;
+                }
+                Object current = match->second.AsObject();
+                if (key == "block") {
+                    RemoveInheritedModelPath(current, incoming);
+                    if (current.Get("texture") || incoming.Get("texture")) {
+                        NormalizeFaces(current, "texture", true);
+                        NormalizeFaces(incoming, "texture", true);
+                    }
+                    const Value* currentModel = current.Get("model");
+                    const Value* incomingModel = incoming.Get("model");
+                    if ((currentModel && currentModel->IsObject()) ||
+                        (incomingModel && incomingModel->IsObject())) {
+                        NormalizeBlockModel(current, basePath);
+                        NormalizeBlockModel(incoming, overridePath);
+                    }
+                } else if (key == "fluid" &&
+                           (current.Get("texture_map") || incoming.Get("texture_map"))) {
+                    NormalizeFaces(current, "texture_map", false);
+                    NormalizeFaces(incoming, "texture_map", false);
+                }
+                match->second = Value(MergeObject(current, incoming, key == "fluid"));
+            }
+        }
+        return document;
     }
 }

@@ -1,0 +1,172 @@
+{
+    "asset": {
+        "version": "2.0",
+        "generator": "Blockbench 5.2.4 glTF exporter"
+    },
+    "scenes": [
+        {
+            "nodes": [
+                0
+            ],
+            "name": "blockbench_export"
+        }
+    ],
+    "scene": 0,
+    "nodes": [
+        {
+            "translation": [
+                -0.5,
+                -0.5,
+                -0.5
+            ],
+            "name": "cube",
+            "mesh": 0
+        }
+    ],
+    "bufferViews": [
+        {
+            "buffer": 0,
+            "byteOffset": 0,
+            "byteLength": 288,
+            "target": 34962,
+            "byteStride": 12
+        },
+        {
+            "buffer": 0,
+            "byteOffset": 288,
+            "byteLength": 288,
+            "target": 34962,
+            "byteStride": 12
+        },
+        {
+            "buffer": 0,
+            "byteOffset": 576,
+            "byteLength": 192,
+            "target": 34962,
+            "byteStride": 8
+        },
+        {
+            "buffer": 0,
+            "byteOffset": 768,
+            "byteLength": 72,
+            "target": 34963
+        }
+    ],
+    "buffers": [
+        {
+            "byteLength": 840,
+            "uri": "data:application/octet-stream;base64,AAAQPwAAID8AABA/AAAQPwAAID8AAOA+AAAQPwAAAAAAABA/AAAQPwAAAAAAAOA+AADgPgAAID8AAOA+AADgPgAAID8AABA/AADgPgAAAAAAAOA+AADgPgAAAAAAABA/AADgPgAAID8AAOA+AAAQPwAAID8AAOA+AADgPgAAID8AABA/AAAQPwAAID8AABA/AADgPgAAAAAAABA/AAAQPwAAAAAAABA/AADgPgAAAAAAAOA+AAAQPwAAAAAAAOA+AADgPgAAID8AABA/AAAQPwAAID8AABA/AADgPgAAAAAAABA/AAAQPwAAAAAAABA/AAAQPwAAID8AAOA+AADgPgAAID8AAOA+AAAQPwAAAAAAAOA+AADgPgAAAAAAAOA+AACAPwAAAAAAAAAAAACAPwAAAAAAAAAAAACAPwAAAAAAAAAAAACAPwAAAAAAAAAAAACAvwAAAAAAAAAAAACAvwAAAAAAAAAAAACAvwAAAAAAAAAAAACAvwAAAAAAAAAAAAAAAAAAgD8AAAAAAAAAAAAAgD8AAAAAAAAAAAAAgD8AAAAAAAAAAAAAgD8AAAAAAAAAAAAAgL8AAAAAAAAAAAAAgL8AAAAAAAAAAAAAgL8AAAAAAAAAAAAAgL8AAAAAAAAAAAAAAAAAAIA/AAAAAAAAAAAAAIA/AAAAAAAAAAAAAIA/AAAAAAAAAAAAAIA/AAAAAAAAAAAAAIC/AAAAAAAAAAAAAIC/AAAAAAAAAAAAAIC/AAAAAAAAAAAAAIC/VVUVPgAAwD4AAEA+AADAPlVVFT4AAIA/AABAPgAAgD9VVRU+AADAPgAAQD4AAMA+VVUVPgAAgD8AAEA+AACAP1VV9T4AAOA+VVUFPwAA4D5VVfU+AAAQP1VVBT8AABA/AABQPwAA4D6rqlo/AADgPgAAUD8AABA/q6paPwAAED9VVRU+AADAPgAAQD4AAMA+VVUVPgAAgD8AAEA+AACAP1VVFT4AAMA+AABAPgAAwD5VVRU+AACAPwAAQD4AAIA/AAACAAEAAgADAAEABAAGAAUABgAHAAUACAAKAAkACgALAAkADAAOAA0ADgAPAA0AEAASABEAEgATABEAFAAWABUAFgAXABUA"
+        }
+    ],
+    "accessors": [
+        {
+            "bufferView": 0,
+            "componentType": 5126,
+            "count": 24,
+            "max": [
+                0.5625,
+                0.625,
+                0.5625
+            ],
+            "min": [
+                0.4375,
+                0,
+                0.4375
+            ],
+            "type": "VEC3"
+        },
+        {
+            "bufferView": 1,
+            "componentType": 5126,
+            "count": 24,
+            "max": [
+                1,
+                1,
+                1
+            ],
+            "min": [
+                -1,
+                -1,
+                -1
+            ],
+            "type": "VEC3"
+        },
+        {
+            "bufferView": 2,
+            "componentType": 5126,
+            "count": 24,
+            "max": [
+                0.8541666865348816,
+                1
+            ],
+            "min": [
+                0.1458333283662796,
+                0.375
+            ],
+            "type": "VEC2"
+        },
+        {
+            "bufferView": 3,
+            "componentType": 5123,
+            "count": 36,
+            "max": [
+                23
+            ],
+            "min": [
+                0
+            ],
+            "type": "SCALAR"
+        }
+    ],
+    "materials": [
+        {
+            "pbrMetallicRoughness": {
+                "metallicFactor": 0,
+                "roughnessFactor": 1,
+                "baseColorTexture": {
+                    "index": 0
+                }
+            },
+            "alphaMode": "MASK",
+            "alphaCutoff": 0.05
+        }
+    ],
+    "textures": [
+        {
+            "sampler": 0,
+            "source": 0,
+            "name": "torch.png"
+        }
+    ],
+    "samplers": [
+        {
+            "magFilter": 9728,
+            "minFilter": 9728,
+            "wrapS": 33071,
+            "wrapT": 33071
+        }
+    ],
+    "images": [
+        {
+            "mimeType": "image/png",
+            "name": "torch.png",
+            "uri": "torch.png"
+        }
+    ],
+    "meshes": [
+        {
+            "primitives": [
+                {
+                    "mode": 4,
+                    "attributes": {
+                        "POSITION": 0,
+                        "NORMAL": 1,
+                        "TEXCOORD_0": 2
+                    },
+                    "indices": 3,
+                    "material": 0
+                }
+            ]
+        }
+    ]
+}

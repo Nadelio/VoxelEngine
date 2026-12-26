@@ -119,7 +119,8 @@ void CubeMesh::SetFaceTiles(const AtlasTexture& atlas, const FaceTileMap& faceTi
     UploadMesh();
 }
 
-bool CubeMesh::SetBlockModel(const BlockData& block, const AtlasTexture& atlas) {
+bool CubeMesh::SetBlockModel(const BlockData& block, const AtlasTexture& atlas,
+                             const std::vector<BlockModelVertex>* pose) {
     std::vector<float> vertices;
     std::vector<std::uint32_t> indices;
     std::array<std::size_t, 6> faceOffsets{};
@@ -177,11 +178,16 @@ bool CubeMesh::SetBlockModel(const BlockData& block, const AtlasTexture& atlas) 
                            {0.45f, 0.5f, 0.0f}, {-0.45f, 0.5f, 0.0f}, uv);
                 break;
             case BlockModel::Custom:
-                if (block.customModelVertices.empty() || block.customModelVertices.size() % 3 != 0)
+                if ((pose ? *pose : block.customModelVertices).empty() ||
+                    (pose ? *pose : block.customModelVertices).size() % 3 != 0)
                     return false;
-                for (const BlockModelVertex& vertex : block.customModelVertices) {
-                    const float u = uv[0] + std::clamp(vertex.uv.x, 0.0f, 1.0f) * (uv[2] - uv[0]);
-                    const float v = uv[1] + std::clamp(vertex.uv.y, 0.0f, 1.0f) * (uv[5] - uv[1]);
+                for (const BlockModelVertex& vertex : (pose ? *pose : block.customModelVertices)) {
+                    const float u = block.customAtlas
+                        ? std::clamp(vertex.uv.x, 0.0f, 1.0f)
+                        : uv[0] + std::clamp(vertex.uv.x, 0.0f, 1.0f) * (uv[2] - uv[0]);
+                    const float v = block.customAtlas
+                        ? std::clamp(vertex.uv.y, 0.0f, 1.0f)
+                        : uv[1] + std::clamp(vertex.uv.y, 0.0f, 1.0f) * (uv[5] - uv[1]);
                     appendVertex(vertex.position, u, v);
                     indices.push_back(static_cast<std::uint32_t>(indices.size()));
                 }

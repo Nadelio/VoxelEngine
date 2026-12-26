@@ -1,0 +1,5 @@
+hand_offset: {
+    position: float[0.2, 1.0, 0.3]
+    rotation: float[20.0, 0.0, 0.0]
+    scale: float[2.0, 2.0, 2.0]
+}

@@ -5,6 +5,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstdint>
+#include <stdexcept>
 #include <vector>
 
 #include <SDL3/SDL.h>
@@ -14,6 +15,8 @@
 #include <glm/gtc/type_ptr.hpp>
 
 #include "MeshConstants.hpp"
+#include "LightingRenderer.hpp"
+#include "MaterialTextures.hpp"
 #include "SkinUV.hpp"
 
 namespace {
@@ -222,6 +225,53 @@ void HandModel::Update(float dtSeconds) {
     } else {
         pointT_ = 1.0f;
     }
+    if (animation_.Advance(dtSeconds)) RefreshAnimatedMesh();
+    if (animation_.Finished()) {
+        const std::string state = animation_.State();
+        if (state == "left_click") StartInteractionState(leftPressed_ ? "left_hold" : "left_release");
+        else if (state == "right_click") StartInteractionState(rightPressed_ ? "right_hold" : "right_release");
+        else if (state == "left_release" || state == "right_release") StartInteractionState("idle");
+    }
+}
+
+void HandModel::RefreshAnimatedMesh() {
+    if (heldBlockData_ && heldAtlas_ &&
+        !heldBlockMesh_.SetBlockModel(*heldBlockData_, *heldAtlas_,
+                                      animation_.Active() ? &animation_.Vertices() : nullptr))
+        throw std::runtime_error("Failed to update animated held block mesh.");
+}
+
+bool HandModel::SetAnimationState(const std::string& state) {
+    if (animation_.IsPlayingState(state)) return true;
+    if (!animation_.SetState(state)) return false;
+    RefreshAnimatedMesh();
+    return true;
+}
+
+void HandModel::StartInteractionState(const std::string& state) {
+    if (SetAnimationState(state)) return;
+    if (state != "idle" && SetAnimationState("idle")) return;
+    if (heldBlockData_)
+        animation_.Reset(heldBlockData_->animatedModel, heldBlockData_->modelConfig.animation, false);
+    RefreshAnimatedMesh();
+}
+
+void HandModel::SetAnimationButton(bool left, bool pressed) {
+    bool& button = left ? leftPressed_ : rightPressed_;
+    if (button == pressed) return;
+    button = pressed;
+    const std::string side = left ? "left" : "right";
+    if (pressed) {
+        if (!SetAnimationState(side + "_click")) StartInteractionState(side + "_hold");
+    } else {
+        StartInteractionState(side + "_release");
+    }
+}
+
+void HandModel::CancelAnimationInput() {
+    if (!leftPressed_ && !rightPressed_) return;
+    leftPressed_ = rightPressed_ = false;
+    StartInteractionState("idle");
 }
 
 void HandModel::SetBlock(uint32_t blockID, const BlockRegistry& registry, const AtlasTexture& atlas) {
@@ -230,10 +280,22 @@ void HandModel::SetBlock(uint32_t blockID, const BlockRegistry& registry, const 
         ClearBlock();
         return;
     }
+    const AtlasTexture* selectedAtlas = &atlas;
+    if (block->customAtlas) {
+        if (block->customAtlas->TextureID() == 0 &&
+            !block->customAtlas->LoadFromFile(block->customTextureFile)) {
+            std::fprintf(stderr, "HandModel: failed to load custom atlas for block %s.\n", block->name.c_str());
+            ClearBlock();
+            return;
+        }
+        selectedAtlas = block->customAtlas.get();
+    }
     if (hasHeldBlock_ && heldBlockID_ == blockID && heldBlockData_ == block &&
-        heldFluidData_ == nullptr && heldAtlas_ == &atlas) return;
+        heldFluidData_ == nullptr && heldAtlas_ == selectedAtlas) return;
 
-    if (!heldBlockMesh_.SetBlockModel(*block, atlas)) {
+    animation_.Reset(block->animatedModel, block->modelConfig.animation, true);
+    if (!heldBlockMesh_.SetBlockModel(*block, *selectedAtlas,
+                                     animation_.Active() ? &animation_.Vertices() : nullptr)) {
         std::fprintf(stderr, "HandModel: failed to build held model for block %s.\n", block->name.c_str());
         ClearBlock();
         return;
@@ -241,8 +303,11 @@ void HandModel::SetBlock(uint32_t blockID, const BlockRegistry& registry, const 
     heldBlockID_ = blockID;
     heldBlockData_ = block;
     heldFluidData_ = nullptr;
-    heldAtlas_ = &atlas;
+    heldCustomAtlas_ = block->customAtlas;
+    heldAtlas_ = selectedAtlas;
     hasHeldBlock_ = true;
+    if (leftPressed_) StartInteractionState("left_hold");
+    else if (rightPressed_) StartInteractionState("right_hold");
 }
 
 void HandModel::SetFluid(const FluidData& fd, const AtlasTexture& atlas) {
@@ -255,42 +320,26 @@ void HandModel::SetFluid(const FluidData& fd, const AtlasTexture& atlas) {
         sLoggedFluid = true;
     }
     heldBlockMesh_.SetFaceTiles(atlas, fd.faceTiles);
+    animation_.Reset(nullptr, {}, false);
     heldBlockID_ = fd.fluidID;
     heldBlockData_ = nullptr;
     heldFluidData_ = &fd;
     heldAtlas_ = &atlas;
+    heldCustomAtlas_.reset();
     hasHeldBlock_ = true;
 }
 
 void HandModel::ClearBlock() {
+    animation_.Reset(nullptr, {}, false);
     heldBlockID_ = 0;
     heldBlockData_ = nullptr;
     heldFluidData_ = nullptr;
     heldAtlas_ = nullptr;
+    heldCustomAtlas_.reset();
     hasHeldBlock_ = false;
 }
 
-void HandModel::Draw(
-    Shader& blockShader,
-    Shader& skinShader,
-    const AtlasTexture& blockAtlas,
-    int viewportWidth,
-    int viewportHeight
-) const {
-    (void)blockShader;
-
-    if (!initialized_ || viewportWidth <= 0 || viewportHeight <= 0) {
-        return;
-    }
-
-    const bool canDrawArm = (skinTexture_.TextureID() != 0 && skinShader.Program() != 0);
-    if (!canDrawArm && !hasHeldBlock_) {
-        return;
-    }
-
-    const float aspect = static_cast<float>(viewportWidth) / static_cast<float>(viewportHeight);
-    const glm::mat4 proj = glm::perspective(glm::radians(70.0f), aspect, 0.01f, 8.0f);
-
+glm::mat4 HandModel::RootModel() const {
     const float swing = smoothStep01(1.0f - swingT_);
     const float point = smoothStep01(1.0f - pointT_);
 
@@ -306,6 +355,62 @@ void HandModel::Draw(
     root = glm::rotate(root, glm::radians(45.0f + 16.0f * xSwing - 50.0f * point), glm::vec3(0.0f, 1.0f, 0.0f));
     root = glm::rotate(root, glm::radians(-80.0f * xSwing - 30.0f * point), glm::vec3(1.0f, 0.0f, 0.0f));
     root = glm::rotate(root, glm::radians(-20.0f * zSwing + 10.0f * point), glm::vec3(0.0f, 0.0f, 1.0f));
+    return root;
+}
+
+glm::mat4 HandModel::HeldModel() const {
+    glm::mat4 model = RootModel();
+    model = glm::translate(model, glm::vec3(0.18f, -0.06f, -0.36f));
+    model = glm::rotate(model, glm::radians(35.0f), glm::vec3(0.0f, 1.0f, 0.0f));
+    model = glm::rotate(model, glm::radians(-20.0f), glm::vec3(1.0f, 0.0f, 0.0f));
+    model = glm::scale(model, glm::vec3(0.34f));
+    if (heldBlockData_) {
+        const BlockModelConfig& config = heldBlockData_->modelConfig;
+        model = glm::translate(model, config.handPosition);
+        model = glm::translate(model, config.pivot);
+        model = glm::rotate(model, glm::radians(config.handRotation.x), glm::vec3(1, 0, 0));
+        model = glm::rotate(model, glm::radians(config.handRotation.y), glm::vec3(0, 1, 0));
+        model = glm::rotate(model, glm::radians(config.handRotation.z), glm::vec3(0, 0, 1));
+        model = glm::scale(model, config.handScale);
+        model = glm::translate(model, -config.pivot);
+    }
+    return model;
+}
+
+glm::mat4 HandModel::HeldWorldModel(const glm::mat4& firstPersonView) const {
+    return glm::inverse(firstPersonView) * HeldModel();
+}
+
+glm::mat4 HandModel::HeldLightWorldModel(const glm::mat4& firstPersonView) const {
+    const glm::mat4 root = heldBlockData_ && heldBlockData_->animatedModel
+        ? animation_.NodeDelta(heldBlockData_->modelConfig.rootNode) : glm::mat4(1.0f);
+    return HeldWorldModel(firstPersonView) * root;
+}
+
+void HandModel::Draw(
+    Shader& blockShader,
+    Shader& skinShader,
+    const AtlasTexture& blockAtlas,
+    int viewportWidth,
+    int viewportHeight,
+    const glm::mat4& firstPersonView,
+    const LightingRenderer* lighting,
+    const LightingFrame* frame,
+    const glm::mat4& lightSpaceMatrix
+) const {
+    (void)blockAtlas;
+    (void)blockShader;
+    if ((lighting == nullptr) != (frame == nullptr))
+        throw std::invalid_argument("First-person lighting requires both a renderer and a frame.");
+    if (!initialized_ || viewportWidth <= 0 || viewportHeight <= 0) return;
+    const bool canDrawArm = (skinTexture_.TextureID() != 0 && skinShader.Program() != 0);
+    if (!canDrawArm && !hasHeldBlock_) return;
+    const float aspect = static_cast<float>(viewportWidth) / static_cast<float>(viewportHeight);
+    const glm::mat4 proj = glm::perspective(glm::radians(70.0f), aspect, 0.01f, 8.0f);
+    const glm::mat4 inverseView = glm::inverse(firstPersonView);
+    const glm::mat4 root = RootModel();
+    if (lighting) lighting->Apply(skinShader, *frame);
+    else LightingRenderer::ApplyUnlit(skinShader);
 
     glDisable(GL_CULL_FACE);
 
@@ -316,18 +421,9 @@ void HandModel::Draw(
         skinShader.SetInt("uShadowMap", 1);
         skinShader.SetInt("uUseSkinning", 0);
         skinShader.SetInt("uJointCount", 0);
-        skinShader.SetInt("uReceiveShadows", 0);
-        skinShader.SetVec3("uSunDirection", 0.0f, 1.0f, 0.0f);
-        skinShader.SetVec3("uSunColor", 0.0f, 0.0f, 0.0f);
-        skinShader.SetVec3("uAmbientColor", 1.0f, 1.0f, 1.0f);
-        skinShader.SetVec3("uPointLightPos", 0.0f, 0.0f, 0.0f);
-        skinShader.SetVec3("uPointLightColor", 0.0f, 0.0f, 0.0f);
-        skinShader.SetFloat("uPointLightRange", 1.0f);
-        skinShader.SetFloat("uPointLightIntensity", 0.0f);
-
-        const glm::mat4 identity(1.0f);
-        skinShader.SetMat4("uModel", glm::value_ptr(identity));
-        skinShader.SetMat4("uLightSpaceMatrix", glm::value_ptr(identity));
+        skinShader.SetInt("uReceiveShadows", lighting ? 1 : 0);
+        MaterialTextures::Disable(skinShader);
+        skinShader.SetMat4("uLightSpaceMatrix", glm::value_ptr(lightSpaceMatrix));
 
         glm::mat4 armModel = root;
         armModel = glm::translate(armModel, glm::vec3(0.26f, -0.22f, -0.30f));
@@ -339,41 +435,36 @@ void HandModel::Draw(
         const glm::mat4 sleeveScale = glm::scale(glm::mat4(1.0f), glm::vec3(0.2675f, 0.7675f, 0.2675f));
 
         glm::mat4 mvp = proj * armModel * armScale;
+        glm::mat4 worldModel = inverseView * armModel * armScale;
+        skinShader.SetMat4("uModel", glm::value_ptr(worldModel));
         skinShader.SetMat4("uMVP", glm::value_ptr(mvp));
         drawMesh(armVao_);
 
         mvp = proj * armModel * sleeveScale;
+        worldModel = inverseView * armModel * sleeveScale;
+        skinShader.SetMat4("uModel", glm::value_ptr(worldModel));
         skinShader.SetMat4("uMVP", glm::value_ptr(mvp));
         drawMesh(sleeveVao_);
     }
 
     if (hasHeldBlock_) {
         skinShader.Use();
-        blockAtlas.Bind(GL_TEXTURE0);
+        heldAtlas_->Bind(GL_TEXTURE0);
         skinShader.SetInt("uSkin", 0);
         skinShader.SetInt("uShadowMap", 1);
         skinShader.SetInt("uUseSkinning", 0);
         skinShader.SetInt("uJointCount", 0);
-        skinShader.SetInt("uReceiveShadows", 0);
-        skinShader.SetVec3("uSunDirection", 0.0f, 1.0f, 0.0f);
-        skinShader.SetVec3("uSunColor", 0.0f, 0.0f, 0.0f);
-        skinShader.SetVec3("uAmbientColor", 1.0f, 1.0f, 1.0f);
-        skinShader.SetVec3("uPointLightPos", 0.0f, 0.0f, 0.0f);
-        skinShader.SetVec3("uPointLightColor", 0.0f, 0.0f, 0.0f);
-        skinShader.SetFloat("uPointLightRange", 1.0f);
-        skinShader.SetFloat("uPointLightIntensity", 0.0f);
+        skinShader.SetInt("uReceiveShadows", lighting ? 1 : 0);
+        skinShader.SetMat4("uLightSpaceMatrix", glm::value_ptr(lightSpaceMatrix));
+        if (heldBlockData_ && heldBlockData_->materialTextures)
+            heldBlockData_->materialTextures->Bind(skinShader, *heldAtlas_);
+        else
+            MaterialTextures::Disable(skinShader);
 
-        const glm::mat4 identity(1.0f);
-        skinShader.SetMat4("uModel", glm::value_ptr(identity));
-        skinShader.SetMat4("uLightSpaceMatrix", glm::value_ptr(identity));
-
-        glm::mat4 heldModel = root;
-        heldModel = glm::translate(heldModel, glm::vec3(0.18f, -0.06f, -0.36f));
-        heldModel = glm::rotate(heldModel, glm::radians(35.0f), glm::vec3(0.0f, 1.0f, 0.0f));
-        heldModel = glm::rotate(heldModel, glm::radians(-20.0f), glm::vec3(1.0f, 0.0f, 0.0f));
-        heldModel = glm::scale(heldModel, glm::vec3(0.34f));
-
+        const glm::mat4 heldModel = HeldModel();
+        const glm::mat4 worldModel = inverseView * heldModel;
         const glm::mat4 heldMvp = proj * heldModel;
+        skinShader.SetMat4("uModel", glm::value_ptr(worldModel));
         skinShader.SetMat4("uMVP", glm::value_ptr(heldMvp));
         heldBlockMesh_.Draw();
     }

@@ -4,6 +4,7 @@
 #include <sstream>
 #include <vector>
 #include <cassert>
+#include <filesystem>
 
 namespace {
     PFNGLCREATESHADERPROC pglCreateShader = nullptr;
@@ -78,8 +79,37 @@ std::string Shader::ReadTextFile(const std::string& path) {
         return {};
     }
 
+    // Includes are relative to their owning shader and bounded to reject cycles.
+    thread_local int includeDepth = 0;
+    if (includeDepth >= 16) {
+        SDL_Log("Shader include nesting exceeded: %s", path.c_str());
+        return {};
+    }
+    struct DepthGuard {
+        int& depth;
+        explicit DepthGuard(int& value) : depth(value) { ++depth; }
+        ~DepthGuard() { --depth; }
+    } guard(includeDepth);
     std::stringstream buffer;
-    buffer << input.rdbuf();
+    std::string line;
+    while (std::getline(input, line)) {
+        const auto start = line.find_first_not_of(" \t");
+        if (start != std::string::npos && line.compare(start, 8, "#include") == 0) {
+            const auto first = line.find('"', start + 8);
+            const auto last = first == std::string::npos ? first : line.find('"', first + 1);
+            if (first == std::string::npos || last == std::string::npos) {
+                SDL_Log("Malformed shader include in: %s", path.c_str());
+                return {};
+            }
+            const auto includedPath = std::filesystem::path(path).parent_path() /
+                line.substr(first + 1, last - first - 1);
+            const std::string included = ReadTextFile(includedPath.string());
+            if (included.empty()) return {};
+            buffer << included << '\n';
+        } else {
+            buffer << line << '\n';
+        }
+    }
     return buffer.str();
 }
 

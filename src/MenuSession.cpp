@@ -563,6 +563,7 @@ bool MenuSession::Frame(int winW, int winH, AppContext& ctx, WorldSession& world
              wantBack = false;
 		std::string  loadPath, loadName, renameNewName;
 		WorldFile::Header loadHeader;
+		std::optional<uint32_t> suppliedLegacyOffset;
 
 		const std::string structuresDir =
 		    (std::filesystem::path(ctx.blocksDataPath).parent_path() / "structures").string();
@@ -570,6 +571,27 @@ bool MenuSession::Frame(int winW, int winH, AppContext& ctx, WorldSession& world
 		               wantLoad, loadPath, loadName, loadHeader,
 		               wantNew, wantDelete, wantRename, renameNewName, wantBack,
 		               winW, winH);
+
+		if(ImGui::BeginPopupModal("Legacy fluid IDs", nullptr, ImGuiWindowFlags_AlwaysAutoResize)) {
+			ImGui::TextUnformatted("Enter the old highest block ID plus one (or 0 if there were no blocks).");
+			ImGui::TextUnformatted("This is required because the old save does not record it.");
+			ImGui::TextUnformatted("An incorrect count can change fluid types. Save after loading to migrate.");
+			ImGui::InputInt("Old fluid ID offset", &legacyFluidOffset);
+			if(legacyOffsetFailed)
+				ImGui::TextUnformatted("Could not load the world with that count. Check it and try again.");
+			if(ImGui::Button("Load") && legacyFluidOffset >= 0) {
+				loadPath = pendingLegacyWorldPath;
+				suppliedLegacyOffset = static_cast<uint32_t>(legacyFluidOffset);
+				wantLoad = true;
+				ImGui::CloseCurrentPopup();
+			}
+			ImGui::SameLine();
+			if(ImGui::Button("Cancel")) {
+				pendingLegacyWorldPath.clear();
+				ImGui::CloseCurrentPopup();
+			}
+			ImGui::EndPopup();
+		}
 
 		if(wantBack) { ctx.gameState = GameState::MAIN_MENU; }
 		if(wantNew)  { ctx.gameState = GameState::NEW_WORLD_MENU; newWorldParams = {}; }
@@ -599,7 +621,7 @@ bool MenuSession::Frame(int winW, int winH, AppContext& ctx, WorldSession& world
 		if(wantLoad) {
 			namespace fs = std::filesystem;
 			const bool loadingStruct =
-			    selectedIdx >= 0 && selectedIdx < static_cast<int>(worldEntries.size())
+			    !suppliedLegacyOffset && selectedIdx >= 0 && selectedIdx < static_cast<int>(worldEntries.size())
 			    && worldEntries[selectedIdx].isStructure;
 			if(loadingStruct) {
 				ctx.grid->Clear();
@@ -620,10 +642,12 @@ bool MenuSession::Frame(int winW, int winH, AppContext& ctx, WorldSession& world
 					std::fprintf(stderr, "Warning: failed to load structure '%s'\n", loadPath.c_str());
 				}
 			} else {
-				ctx.isStructureSession = false;
-				ctx.grid->Clear();
 				WorldFile::Header h;
-				if(WorldFile::Load(loadPath, h, *ctx.grid, *ctx.fluidGrid)) {
+				bool needsLegacyOffset = false;
+				if(WorldFile::Load(loadPath, h, *ctx.grid, *ctx.fluidGrid,
+				                   suppliedLegacyOffset, &needsLegacyOffset)) {
+					ctx.isStructureSession = false;
+					pendingLegacyWorldPath.clear();
 					{
 						for (const auto& dp : h.datapacks) {
 							const std::string blocksPath  = (fs::path(dp) / "blocks.data").string();
@@ -653,6 +677,11 @@ bool MenuSession::Frame(int winW, int winH, AppContext& ctx, WorldSession& world
 					ctx.hotbar->SetSlot(7, OAK_LEAVES); ctx.hotbar->SetSlot(8, OAK_LOGS);
 					worldSession.Enter(ctx, h, loadPath);
 					ctx.gameState = GameState::PLAYING;
+				} else if(needsLegacyOffset || suppliedLegacyOffset) {
+					pendingLegacyWorldPath = loadPath;
+					legacyOffsetFailed = suppliedLegacyOffset.has_value();
+					if(!suppliedLegacyOffset) legacyFluidOffset = -1;
+					ImGui::OpenPopup("Legacy fluid IDs");
 				} else {
 					std::fprintf(stderr, "Warning: failed to load world '%s'\n", loadPath.c_str());
 				}

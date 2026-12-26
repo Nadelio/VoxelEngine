@@ -8,6 +8,7 @@
 
 #include <glm/gtc/type_ptr.hpp>
 #include "MeshConstants.hpp"
+#include "Shader.hpp"
 #include "TransparentRenderQueue.hpp"
 
 namespace {
@@ -161,17 +162,36 @@ bool Chunk::RemoveBlock(int lx, int ly, int lz) {
 }
 
 bool Chunk::RebuildMesh(glm::ivec3 chunkOrigin, const AtlasTexture& atlas, const BlockRegistry& registry,
-                         const std::function<std::optional<Neighbor>(glm::ivec3)>& neighborAtWorld) {
+                         const std::function<std::optional<Neighbor>(glm::ivec3)>& neighborAtWorld,
+                         const std::function<const std::vector<BlockModelVertex>*(glm::ivec3)>& animationAtWorld) {
     std::vector<float>    vertices;
-    std::vector<uint32_t> indices;
-    std::vector<uint32_t> cutoutIndices;
-    std::vector<uint32_t> transparentIndices;
+    struct BuildMaterial {
+        std::shared_ptr<AtlasTexture> owned;
+        const AtlasTexture* atlas;
+        std::shared_ptr<MaterialTextures> maps;
+        bool nativeUV;
+        bool cullLights;
+        std::vector<uint32_t> opaque, cutout, transparent;
+    };
+    std::vector<BuildMaterial> groups;
+    canCullLights_ = false;
+    const auto materialFor = [&](const BlockData& block) -> size_t {
+        const AtlasTexture& texture = block.Texture(atlas);
+        const bool native = block.customAtlas && block.model == BlockModel::Custom &&
+                            !block.customModelVertices.empty();
+        const bool cullLights = block.model == BlockModel::Cube && !block.layers.enabled;
+        canCullLights_ |= cullLights;
+        for (size_t i = 0; i < groups.size(); ++i)
+            if (groups[i].atlas == &texture && groups[i].nativeUV == native &&
+                groups[i].cullLights == cullLights && groups[i].maps == block.materialTextures) return i;
+        if (block.customAtlas && block.customAtlas->TextureID() == 0 &&
+            !block.customAtlas->LoadFromFile(block.customTextureFile))
+            throw std::runtime_error("Could not upload custom atlas for block " + block.name);
+        groups.push_back({block.customAtlas, &texture, block.materialTextures, native, cullLights, {}, {}, {}});
+        return groups.size() - 1;
+    };
     transparentFaces_.clear();
-
-    const int atlasW = atlas.Width()  > 0 ? atlas.Width()  : 1;
-    const int atlasH = atlas.Height() > 0 ? atlas.Height() : 1;
-    const float tileW = static_cast<float>(MeshConstants::kTilePixelSize) / static_cast<float>(atlasW);
-    const float tileH = static_cast<float>(MeshConstants::kTilePixelSize) / static_cast<float>(atlasH);
+    materials_.clear();
 
     const auto neighborAt = [&](glm::ivec3 pos) -> std::optional<Neighbor> {
         if (pos.x >= 0 && pos.x < kSize && pos.y >= 0 && pos.y < kSize &&
@@ -201,9 +221,10 @@ bool Chunk::RebuildMesh(glm::ivec3 chunkOrigin, const AtlasTexture& atlas, const
         int   tileX  = 0;
         int   tileY  = 0;
         int   renderPass = 0;
+        size_t material = 0;
         bool operator==(const MaskCell& o) const {
             return exists == o.exists && (!exists || (tileX == o.tileX && tileY == o.tileY &&
-                                                       renderPass == o.renderPass));
+                                                       renderPass == o.renderPass && material == o.material));
         }
     };
 
@@ -250,9 +271,10 @@ bool Chunk::RebuildMesh(glm::ivec3 chunkOrigin, const AtlasTexture& atlas, const
                 const uint8_t rot = blocks_[lp.x][lp.y][lp.z].rotation;
                 const int srcFace = (rot < 6) ? kFaceRemap[rot][f] : f;
                 const FaceTile& tile = blockData->faceTiles.at(static_cast<std::size_t>(srcFace));
-                const int pass = atlas.TileHasPartialAlpha(tile.x, tile.y) ? 2 :
+                const size_t material = materialFor(*blockData);
+                const int pass = groups[material].atlas->TileHasPartialAlpha(tile.x, tile.y) ? 2 :
                                  (seeThrough(*blockData) ? 1 : 0);
-                mask[u][v] = {true, tile.x, tile.y, pass};
+                mask[u][v] = {true, tile.x, tile.y, pass, material};
             }}
 
             memset(visited, 0, sizeof(visited));
@@ -262,6 +284,9 @@ bool Chunk::RebuildMesh(glm::ivec3 chunkOrigin, const AtlasTexture& atlas, const
                 if (!mask[u0][v0].exists || visited[u0][v0]) continue;
 
                 const MaskCell& cell = mask[u0][v0];
+                BuildMaterial& material = groups[cell.material];
+                const float tileW = float(MeshConstants::kTilePixelSize) / float(std::max(1, material.atlas->Width()));
+                const float tileH = float(MeshConstants::kTilePixelSize) / float(std::max(1, material.atlas->Height()));
 
                 int W = 1;
                 while (u0 + W < kSize && mask[u0 + W][v0] == cell && !visited[u0 + W][v0])
@@ -319,8 +344,8 @@ bool Chunk::RebuildMesh(glm::ivec3 chunkOrigin, const AtlasTexture& atlas, const
                     vertices.push_back(normal.z);
                 }
 
-                auto& destination = cell.renderPass == 2 ? transparentIndices :
-                                    (cell.renderPass == 1 ? cutoutIndices : indices);
+                auto& destination = cell.renderPass == 2 ? material.transparent :
+                                    (cell.renderPass == 1 ? material.cutout : material.opaque);
                 destination.insert(destination.end(), {baseIndex, baseIndex + 1, baseIndex + 2,
                                                        baseIndex + 2, baseIndex + 3, baseIndex});
                 if (cell.renderPass == 2) {
@@ -330,7 +355,8 @@ bool Chunk::RebuildMesh(glm::ivec3 chunkOrigin, const AtlasTexture& atlas, const
                     center[V] = (vLow + vHigh) * 0.5f;
                     glm::vec3 normal(0.0f);
                     normal[N] = static_cast<float>(fi.normalDir);
-                    transparentFaces_.push_back({center + glm::vec3(chunkOrigin), normal});
+                    transparentFaces_.push_back({center + glm::vec3(chunkOrigin), normal,
+                                                 material.transparent.size() - 6, 6, cell.material});
                 }
             }}
         }
@@ -339,7 +365,8 @@ bool Chunk::RebuildMesh(glm::ivec3 chunkOrigin, const AtlasTexture& atlas, const
     const auto appendQuad = [&](const glm::vec3& a, const glm::vec3& b,
                                 const glm::vec3& c, const glm::vec3& d,
                                 const float u0, const float v0,
-                                const float u1, const float v1, bool blended, float height) {
+                                const float u1, const float v1, bool blended, float height,
+                                size_t materialIndex) {
         const glm::vec3 ab = b - a;
         const glm::vec3 ac = c - a;
         glm::vec3 normal = glm::normalize(glm::cross(ab, ac));
@@ -361,14 +388,17 @@ bool Chunk::RebuildMesh(glm::ivec3 chunkOrigin, const AtlasTexture& atlas, const
             vertices.push_back(normal.y);
             vertices.push_back(normal.z);
         }
-        auto& destination = blended ? transparentIndices : cutoutIndices;
+        auto& material = groups[materialIndex];
+        auto& destination = blended ? material.transparent : material.cutout;
         destination.insert(destination.end(), {baseIndex, baseIndex + 1, baseIndex + 2,
                                                baseIndex + 2, baseIndex + 3, baseIndex});
-        if (blended) transparentFaces_.push_back({(a + b + c + d) * 0.25f + glm::vec3(chunkOrigin), normal});
+        if (blended) transparentFaces_.push_back({(a + b + c + d) * 0.25f + glm::vec3(chunkOrigin),
+                                                  normal, material.transparent.size() - 6, 6, materialIndex});
     };
 
     const auto appendBillboard = [&](const glm::vec3& center, const float u0, const float v0,
-                                     const float u1, const float v1, bool blended, float height) {
+                                     const float u1, const float v1, bool blended, float height,
+                                     size_t materialIndex) {
         const uint32_t baseIndex = static_cast<uint32_t>(vertices.size() / 10);
         constexpr float kHalfWidth = 0.45f;
         const float kHalfHeight = 0.5f * height;
@@ -382,11 +412,13 @@ bool Chunk::RebuildMesh(glm::ivec3 chunkOrigin, const AtlasTexture& atlas, const
             vertices.insert(vertices.end(), {center.x, center.y, center.z,
                 uvs[i][0], uvs[i][1], u0, v0, offsets[i][0], offsets[i][1], 2.0f});
         }
-        auto& destination = blended ? transparentIndices : cutoutIndices;
+        auto& material = groups[materialIndex];
+        auto& destination = blended ? material.transparent : material.cutout;
         destination.insert(destination.end(), {baseIndex, baseIndex + 1, baseIndex + 2,
                                                baseIndex + 2, baseIndex + 3, baseIndex});
         if (blended)
-            transparentFaces_.push_back({center + glm::vec3(chunkOrigin), glm::vec3(0.0f, 0.0f, 1.0f)});
+            transparentFaces_.push_back({center + glm::vec3(chunkOrigin), glm::vec3(0.0f, 0.0f, 1.0f),
+                                         material.transparent.size() - 6, 6, materialIndex});
     };
 
     for (int lx = 0; lx < kSize; ++lx)
@@ -398,17 +430,24 @@ bool Chunk::RebuildMesh(glm::ivec3 chunkOrigin, const AtlasTexture& atlas, const
         if (!blockData || blockData->model != BlockModel::Custom ||
             blockData->customModelVertices.empty()) continue;
 
+        const size_t materialIndex = materialFor(*blockData);
+        auto& material = groups[materialIndex];
+        const float tileW = float(MeshConstants::kTilePixelSize) / float(std::max(1, material.atlas->Width()));
+        const float tileH = float(MeshConstants::kTilePixelSize) / float(std::max(1, material.atlas->Height()));
         const FaceTile& tile = blockData->faceTiles[4];
         const float tileU = static_cast<float>(tile.x) * tileW;
         const float tileV = static_cast<float>(tile.y) * tileH;
-        const bool blended = atlas.TileHasPartialAlpha(tile.x, tile.y);
-        auto& destination = blended ? transparentIndices : cutoutIndices;
+        const bool blended = material.nativeUV ? material.atlas->HasPartialAlpha() :
+                             material.atlas->TileHasPartialAlpha(tile.x, tile.y);
+        auto& destination = blended ? material.transparent : material.cutout;
         const glm::vec3 center(lx, ly, lz);
-        for (size_t i = 0; i < blockData->customModelVertices.size(); i += 3) {
+        const auto* posed = animationAtWorld ? animationAtWorld(chunkOrigin + glm::ivec3(lx, ly, lz)) : nullptr;
+        const auto& modelVertices = posed ? *posed : blockData->customModelVertices;
+        for (size_t i = 0; i < modelVertices.size(); i += 3) {
             const uint32_t baseIndex = static_cast<uint32_t>(vertices.size() / 10);
             glm::vec3 faceCenter(0.0f);
             for (size_t corner = 0; corner < 3; ++corner) {
-                const BlockModelVertex& vertex = blockData->customModelVertices[i + corner];
+                const BlockModelVertex& vertex = modelVertices[i + corner];
                 glm::vec3 local = vertex.position;
                 const float height = blockData->layers.Height(cell.layers);
                 local.y = (local.y + 0.5f) * height - 0.5f;
@@ -416,17 +455,20 @@ bool Chunk::RebuildMesh(glm::ivec3 chunkOrigin, const AtlasTexture& atlas, const
                 const glm::vec3 normal = glm::normalize(glm::vec3(vertex.normal.x,
                                                                   vertex.normal.y / height,
                                                                   vertex.normal.z));
-                const float u = tileU + std::clamp(vertex.uv.x, 0.0f, 1.0f) * tileW;
-                const float v = tileV + std::clamp(vertex.uv.y, 0.0f, 1.0f) * tileH;
+                const float u = material.nativeUV ? std::clamp(vertex.uv.x, 0.0f, 1.0f) :
+                    tileU + std::clamp(vertex.uv.x, 0.0f, 1.0f) * tileW;
+                const float v = material.nativeUV ? std::clamp(vertex.uv.y, 0.0f, 1.0f) :
+                    tileV + std::clamp(vertex.uv.y, 0.0f, 1.0f) * tileH;
                 vertices.insert(vertices.end(), {position.x, position.y, position.z,
-                    u, v, tileU, tileV, normal.x, normal.y, normal.z});
+                    u, v, material.nativeUV ? 0.0f : tileU, material.nativeUV ? 0.0f : tileV,
+                    normal.x, normal.y, normal.z});
                 faceCenter += position;
             }
             destination.insert(destination.end(), {baseIndex, baseIndex + 1, baseIndex + 2});
             if (blended) {
                 faceCenter = faceCenter / 3.0f + glm::vec3(chunkOrigin);
-                const BlockModelVertex& first = blockData->customModelVertices[i];
-                transparentFaces_.push_back({faceCenter, first.normal});
+                const BlockModelVertex& first = modelVertices[i];
+                transparentFaces_.push_back({faceCenter, first.normal, material.transparent.size() - 3, 3, materialIndex});
             }
         }
     }
@@ -441,6 +483,10 @@ bool Chunk::RebuildMesh(glm::ivec3 chunkOrigin, const AtlasTexture& atlas, const
             (blockData->model != BlockModel::Cube &&
              (blockData->model != BlockModel::Custom || !blockData->customModelVertices.empty()))) continue;
 
+        const size_t materialIndex = materialFor(*blockData);
+        auto& material = groups[materialIndex];
+        const float tileW = float(MeshConstants::kTilePixelSize) / float(std::max(1, material.atlas->Width()));
+        const float tileH = float(MeshConstants::kTilePixelSize) / float(std::max(1, material.atlas->Height()));
         const uint8_t layerCount = cell.layers == 0
             ? blockData->layers.defaultLayers
             : std::clamp(cell.layers, blockData->layers.minLayers, blockData->layers.maxLayers);
@@ -489,9 +535,9 @@ bool Chunk::RebuildMesh(glm::ivec3 chunkOrigin, const AtlasTexture& atlas, const
                 vertices.insert(vertices.end(), {p.x, p.y, p.z, uvU, uvV, tileU, tileV,
                                                   normal.x, normal.y, normal.z});
             }
-            const bool blended = atlas.TileHasPartialAlpha(tile.x, tile.y);
-            auto& destination = blended ? transparentIndices :
-                                (seeThrough(*blockData) ? cutoutIndices : indices);
+            const bool blended = material.atlas->TileHasPartialAlpha(tile.x, tile.y);
+            auto& destination = blended ? material.transparent :
+                                (seeThrough(*blockData) ? material.cutout : material.opaque);
             destination.insert(destination.end(), {base, base + 1, base + 2, base + 2, base + 3, base});
             if (blended) {
                 glm::vec3 faceCenter = center;
@@ -499,7 +545,8 @@ bool Chunk::RebuildMesh(glm::ivec3 chunkOrigin, const AtlasTexture& atlas, const
                 faceCenter[fi.vAxis] = (lowV + highV) * 0.5f;
                 glm::vec3 normal(0.0f);
                 normal[fi.normalAxis] = static_cast<float>(fi.normalDir);
-                transparentFaces_.push_back({faceCenter + glm::vec3(chunkOrigin), normal});
+                transparentFaces_.push_back({faceCenter + glm::vec3(chunkOrigin), normal,
+                                             material.transparent.size() - 6, 6, materialIndex});
             }
         }
     }
@@ -513,12 +560,16 @@ bool Chunk::RebuildMesh(glm::ivec3 chunkOrigin, const AtlasTexture& atlas, const
         if (!blockData || blockData->model == BlockModel::Cube ||
             blockData->model == BlockModel::Custom) continue;
 
+        const size_t materialIndex = materialFor(*blockData);
+        auto& material = groups[materialIndex];
+        const float tileW = float(MeshConstants::kTilePixelSize) / float(std::max(1, material.atlas->Width()));
+        const float tileH = float(MeshConstants::kTilePixelSize) / float(std::max(1, material.atlas->Height()));
         const glm::vec3 center(lx, ly, lz);
         const float u0 = static_cast<float>(blockData->faceTiles[4].x) * tileW;
         const float v0 = static_cast<float>(blockData->faceTiles[4].y) * tileH;
         const float u1 = u0 + tileW;
         const float v1 = v0 + tileH;
-        const bool blended = atlas.TileHasPartialAlpha(blockData->faceTiles[4].x, blockData->faceTiles[4].y);
+        const bool blended = material.atlas->TileHasPartialAlpha(blockData->faceTiles[4].x, blockData->faceTiles[4].y);
         const float height = blockData->layers.Height(cell.layers);
         const float top = height - 0.5f;
 
@@ -527,33 +578,53 @@ bool Chunk::RebuildMesh(glm::ivec3 chunkOrigin, const AtlasTexture& atlas, const
                        center + glm::vec3(-0.45f, -0.5f,  0.45f),
                        center + glm::vec3(-0.45f,  top,  0.45f),
                        center + glm::vec3(-0.45f,  top, -0.45f),
-                       u0, v0, u1, v1, blended, height);
+                       u0, v0, u1, v1, blended, height, materialIndex);
             appendQuad(center + glm::vec3(-0.45f, -0.5f, -0.45f),
                        center + glm::vec3( 0.45f, -0.5f, -0.45f),
                        center + glm::vec3( 0.45f,  top, -0.45f),
                        center + glm::vec3(-0.45f,  top, -0.45f),
-                       u0, v0, u1, v1, blended, height);
+                       u0, v0, u1, v1, blended, height, materialIndex);
         } else if (blockData->model == BlockModel::Billboard) {
             appendBillboard(center + glm::vec3(0, (height - 1.0f) * 0.5f, 0),
-                            u0, v0, u1, v1, blended, height);
+                            u0, v0, u1, v1, blended, height, materialIndex);
         } else {
             appendQuad(center + glm::vec3(-0.45f, -0.5f, -0.45f),
                        center + glm::vec3( 0.45f, -0.5f,  0.45f),
                        center + glm::vec3( 0.45f,  top,  0.45f),
                        center + glm::vec3(-0.45f,  top, -0.45f),
-                       u0, v0, u1, v1, blended, height);
+                       u0, v0, u1, v1, blended, height, materialIndex);
             appendQuad(center + glm::vec3( 0.45f, -0.5f, -0.45f),
                        center + glm::vec3(-0.45f, -0.5f,  0.45f),
                        center + glm::vec3(-0.45f,  top,  0.45f),
                        center + glm::vec3( 0.45f,  top, -0.45f),
-                       u0, v0, u1, v1, blended, height);
+                       u0, v0, u1, v1, blended, height, materialIndex);
         }
     }
 
-    opaqueIndexCount_ = static_cast<int>(indices.size());
-    cutoutIndexCount_ = static_cast<int>(cutoutIndices.size());
-    indices.insert(indices.end(), cutoutIndices.begin(), cutoutIndices.end());
-    indices.insert(indices.end(), transparentIndices.begin(), transparentIndices.end());
+    std::vector<uint32_t> indices;
+    std::vector<size_t> transparentOffsets;
+    opaqueIndexCount_ = cutoutIndexCount_ = 0;
+    for (const auto& group : groups) {
+        const size_t opaqueOffset = indices.size();
+        indices.insert(indices.end(), group.opaque.begin(), group.opaque.end());
+        const size_t cutoutOffset = indices.size();
+        indices.insert(indices.end(), group.cutout.begin(), group.cutout.end());
+        transparentOffsets.push_back(indices.size());
+        indices.insert(indices.end(), group.transparent.begin(), group.transparent.end());
+        materials_.push_back({group.owned, group.atlas, group.maps, group.nativeUV, group.cullLights, opaqueOffset,
+            static_cast<GLsizei>(group.opaque.size()), cutoutOffset, static_cast<GLsizei>(group.cutout.size())});
+        opaqueIndexCount_ += static_cast<int>(group.opaque.size());
+        cutoutIndexCount_ += static_cast<int>(group.cutout.size());
+    }
+    for (auto& face : transparentFaces_) face.indexOffset += transparentOffsets[face.material];
+    if (!vertices.empty()) {
+        meshMin_ = meshMax_ = glm::vec3(vertices[0], vertices[1], vertices[2]);
+        for (size_t i = 10; i < vertices.size(); i += 10) {
+            const glm::vec3 position(vertices[i], vertices[i + 1], vertices[i + 2]);
+            meshMin_ = glm::min(meshMin_, position);
+            meshMax_ = glm::max(meshMax_, position);
+        }
+    }
     if (!EnsureGPUResources()) return false;
 
     cglBindVertexArray(vao_);
@@ -577,29 +648,70 @@ bool Chunk::RebuildMesh(glm::ivec3 chunkOrigin, const AtlasTexture& atlas, const
     return true;
 }
 
-void Chunk::DrawOpaque() const {
+void Chunk::DrawOpaque(Shader& shader, int lightOffset, int lightCount, bool bindMaterials) const {
     if (vao_ == 0 || opaqueIndexCount_ == 0) return;
     cglBindVertexArray(vao_);
-    glDrawElements(GL_TRIANGLES, opaqueIndexCount_, GL_UNSIGNED_INT, reinterpret_cast<void*>(0));
+    for (const auto& material : materials_) {
+        if (!material.opaqueCount) continue;
+        const bool cullLights = material.cullLights && lightOffset >= 0;
+        shader.SetInt("uUseChunkLightList", cullLights ? 1 : 0);
+        if (cullLights) {
+            shader.SetInt("uChunkLightOffset", lightOffset);
+            shader.SetInt("uChunkLightCount", lightCount);
+        }
+        material.atlas->Bind(GL_TEXTURE0);
+        if (bindMaterials) {
+            if (material.maps) material.maps->Bind(shader, *material.atlas);
+            else MaterialTextures::Disable(shader);
+        }
+        shader.SetInt("uNativeUV", material.nativeUV ? 1 : 0);
+        shader.SetVec2("uTileSize",
+            material.nativeUV ? 1.0f : float(MeshConstants::kTilePixelSize) / float(std::max(1, material.atlas->Width())),
+            material.nativeUV ? 1.0f : float(MeshConstants::kTilePixelSize) / float(std::max(1, material.atlas->Height())));
+        glDrawElements(GL_TRIANGLES, material.opaqueCount, GL_UNSIGNED_INT,
+                       reinterpret_cast<void*>(material.opaqueOffset * sizeof(uint32_t)));
+    }
 }
 
-void Chunk::DrawCutout() const {
+void Chunk::DrawCutout(Shader& shader, int lightOffset, int lightCount, bool bindMaterials) const {
     if (vao_ == 0 || cutoutIndexCount_ == 0) return;
     cglBindVertexArray(vao_);
-    glDrawElements(GL_TRIANGLES, cutoutIndexCount_, GL_UNSIGNED_INT,
-                   reinterpret_cast<void*>(static_cast<size_t>(opaqueIndexCount_) * sizeof(uint32_t)));
+    for (const auto& material : materials_) {
+        if (!material.cutoutCount) continue;
+        const bool cullLights = material.cullLights && lightOffset >= 0;
+        shader.SetInt("uUseChunkLightList", cullLights ? 1 : 0);
+        if (cullLights) {
+            shader.SetInt("uChunkLightOffset", lightOffset);
+            shader.SetInt("uChunkLightCount", lightCount);
+        }
+        material.atlas->Bind(GL_TEXTURE0);
+        if (bindMaterials) {
+            if (material.maps) material.maps->Bind(shader, *material.atlas);
+            else MaterialTextures::Disable(shader);
+        }
+        shader.SetInt("uNativeUV", material.nativeUV ? 1 : 0);
+        shader.SetVec2("uTileSize",
+            material.nativeUV ? 1.0f : float(MeshConstants::kTilePixelSize) / float(std::max(1, material.atlas->Width())),
+            material.nativeUV ? 1.0f : float(MeshConstants::kTilePixelSize) / float(std::max(1, material.atlas->Height())));
+        glDrawElements(GL_TRIANGLES, material.cutoutCount, GL_UNSIGNED_INT,
+                       reinterpret_cast<void*>(material.cutoutOffset * sizeof(uint32_t)));
+    }
 }
 
-void Chunk::QueueTransparentFaces(TransparentRenderQueue& queue, Shader& shader, glm::ivec3 origin) const {
+void Chunk::QueueTransparentFaces(TransparentRenderQueue& queue, Shader& shader, glm::ivec3 origin,
+                                  int lightOffset, int lightCount) const {
     if (vao_ == 0) return;
-    for (size_t face = 0; face < transparentFaces_.size(); ++face)
-        queue.Add(transparentFaces_[face].center, transparentFaces_[face].normal, origin, vao_,
-                  static_cast<size_t>(opaqueIndexCount_ + cutoutIndexCount_) + face * 6, shader);
+    for (const TransparentFace& face : transparentFaces_)
+        queue.Add(face.center, face.normal, origin, vao_, face.indexOffset,
+                  face.indexCount, shader, materials_[face.material].atlas,
+                  materials_[face.material].nativeUV,
+                  materials_[face.material].cullLights ? lightOffset : -1, lightCount,
+                  materials_[face.material].maps.get());
 }
 
-void Chunk::DrawShadow() const {
-    DrawOpaque();
-    DrawCutout();
+void Chunk::DrawShadow(Shader& shader) const {
+    DrawOpaque(shader, -1, 0, false);
+    DrawCutout(shader, -1, 0, false);
 }
 
 void Chunk::DrawWireframe() const {

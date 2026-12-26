@@ -25,6 +25,9 @@ struct MenuSession {
 	std::vector<WorldEntry> worldEntries;
 	int                     selectedIdx   = -1;
 	NewWorldParams          newWorldParams;
+	std::string             pendingLegacyWorldPath;
+	int                     legacyFluidOffset = -1;
+	bool                    legacyOffsetFailed = false;
 	std::vector<std::string> skinPaths;
 	std::vector<std::string> skinNames;
 	int                      selectedSkinIdx = -1;

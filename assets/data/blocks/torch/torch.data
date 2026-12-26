@@ -1,0 +1,31 @@
+block: {
+    id: 14,
+    name: "TORCH"
+    gravity: false
+    transparent: true
+    emits_light: {
+        position: float[0.0, 0.1, 0.0]
+        color: float[1.0, 0.65, 0.3]
+        intensity: 0.9..1.1
+        range: 7.0..8.0
+        flicker_period: 1.5
+    }
+    texture: {
+        front: int[0, 0]
+        back: int[0, 0]
+        left: int[0, 0]
+        right: int[0, 0]
+        top: int[1, 0]
+        bottom: int[2, 0]
+        custom_texture: "blocks/torch/torch.png" # root folder for textures is always ./assets/textures/
+        material: {
+            emission_texture:  "blocks/torch/emission.png"  # grayscale textures meant to represent the value of emission at that part of the texture
+            metallic_texture:  "blocks/torch/metallic.png"  # grayscale textures meant to represent the value of metallic at that part of the texture
+            roughness_texture: "blocks/torch/roughness.png" # grayscale textures meant to represent the value of roughness at that part of the texture
+        }
+    }
+    model: {
+        type: tag[model],
+        custom_model: "blocks/torch/torch.gltf" # root folder for models is always ./assets/models/
+    }
+}

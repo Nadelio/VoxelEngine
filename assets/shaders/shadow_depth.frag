@@ -5,8 +5,10 @@ in vec2 vTileOrigin;
 uniform sampler2D uAtlas;
 uniform vec2 uTileSize;
 uniform bool uUseAtlas;
+uniform int uNativeUV;
 
 void main() {
-    if (uUseAtlas && texture(uAtlas, mod(vUV - vTileOrigin, uTileSize) + vTileOrigin).a < 0.1)
+    vec2 uv = uNativeUV != 0 ? vUV : mod(vUV - vTileOrigin, uTileSize) + vTileOrigin;
+    if (uUseAtlas && texture(uAtlas, uv).a < 0.1)
         discard;
 }

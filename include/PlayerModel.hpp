@@ -12,6 +12,7 @@
 
 #include "AnimationHandler.hpp"
 #include "CapeModel.hpp"
+#include "LightingRenderer.hpp"
 #include "Physics.hpp"
 #include "Shader.hpp"
 #include "SkinTexture.hpp"
@@ -51,16 +52,19 @@ public:
         const glm::mat4& lightSpaceMatrix,
         const Physics::Entity& player,
         const glm::vec3& cameraForward,
-        bool firstPerson
+        bool firstPerson,
+        const LightingRenderer* lightingRenderer = nullptr,
+        const LightingFrame* lightingFrame = nullptr
     ) const;
 
-    void DrawShadow(
-        Shader& shadowShader,
-        const glm::mat4& lightSpaceMatrix,
+    void PrepareShadow(
         const Physics::Entity& player,
         const glm::vec3& cameraForward,
         bool firstPerson
-    ) const;
+    );
+    void DrawShadow(Shader& shadowShader, const glm::mat4& lightSpaceMatrix) const;
+    std::uint64_t ShadowRevision() const { return shadowRevision_; }
+    bool ShadowMayIntersect(const glm::vec3& position, float range) const;
 
 private:
     struct PrimitiveGpu {
@@ -69,6 +73,7 @@ private:
         GLuint ebo = 0;
         GLsizei indexCount = 0;
         bool hasSkinning = false;
+        std::vector<float> shadowVertices;
     };
 
     struct Mesh {
@@ -89,6 +94,12 @@ private:
     struct Skin {
         std::vector<int> joints;
         std::vector<glm::mat4> inverseBindMatrices;
+    };
+
+    struct ShadowNode {
+        std::size_t mesh;
+        glm::mat4 model;
+        std::vector<glm::mat4> joints;
     };
 
     bool LoadGltf(const std::string& gltfPath);
@@ -120,6 +131,16 @@ private:
     std::vector<int> rootNodes_;
     std::vector<Mesh> meshes_;
     std::vector<Skin> skins_;
+    std::vector<ShadowNode> shadowNodes_;
+    glm::mat4 shadowCapeTransform_{1.0f};
+    bool shadowCapeReady_ = false;
+    float shadowCapeFlap_ = 0.0f;
+    float shadowCapeLean_ = 0.0f;
+    float shadowCapeLean2_ = 0.0f;
+    std::uint64_t shadowRevision_ = 0;
+    glm::vec3 shadowBoundsMin_{0.0f};
+    glm::vec3 shadowBoundsMax_{0.0f};
+    bool shadowBoundsValid_ = false;
 
     int capeAnchorNode_ = -1;
 

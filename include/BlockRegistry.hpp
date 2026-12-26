@@ -3,8 +3,10 @@
 #include <algorithm>
 #include <array>
 #include <cstdint>
+#include <memory>
 #include <optional>
 #include <random>
+#include <stdexcept>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -12,7 +14,9 @@
 #include <glm/glm.hpp>
 
 #include "AtlasTexture.hpp"
+#include "BlockAnimation.hpp"
 #include "CubeMesh.hpp"
+#include "MaterialTextures.hpp"
 
 // Controls the spatial distribution pattern used during terrain generation.
 enum class GenTag {
@@ -57,10 +61,14 @@ enum class BlockModel {
     Custom
 };
 
-struct BlockModelVertex {
-    glm::vec3 position{};
-    glm::vec3 normal{};
-    glm::vec2 uv{};
+struct BlockModelConfig {
+    std::string rootBone;
+    int rootNode = -1;
+    glm::vec3 pivot{0.0f};
+    glm::vec3 handPosition{0.0f};
+    glm::vec3 handRotation{0.0f};
+    glm::vec3 handScale{1.0f};
+    BlockAnimationSettings animation;
 };
 
 struct BlockDecayRule {
@@ -96,6 +104,14 @@ struct BlockTemperatureRule {
     uint32_t replacementID = 0;
 };
 
+struct BlockLightEmission {
+    glm::vec3 position{0.0f};
+    glm::vec3 color{1.0f};
+    glm::vec2 intensity{1.0f};
+    glm::vec2 range{8.0f};
+    std::optional<float> flickerPeriod;
+};
+
 struct BlockLayerRule {
     bool enabled = false;
     uint8_t minLayers = 1;
@@ -127,7 +143,17 @@ struct BlockData {
     bool affectedByGravity = false;
     BlockModel model = BlockModel::Cube;
     std::string customModelPath;
+    std::string customTexturePath;
+    std::string customTextureFile;
+    std::shared_ptr<AtlasTexture> customAtlas;
+    std::string emissionTexturePath;
+    std::string metallicTexturePath;
+    std::string roughnessTexturePath;
+    std::shared_ptr<MaterialTextures> materialTextures;
+    std::optional<BlockLightEmission> emitsLight;
     std::vector<BlockModelVertex> customModelVertices;
+    std::shared_ptr<const BlockAnimationModel> animatedModel;
+    BlockModelConfig modelConfig;
     BlockDecayRule decay{};
     BlockGrowthRule growth{};
     BlockTemperatureRule temperatureTransform{};
@@ -140,8 +166,18 @@ struct BlockData {
     bool        hasCustomGenTag = false; // true only when gen_tag was explicitly defined
     RotateAxes  canRotate;
 
-    bool IsSeeThrough(const AtlasTexture& texture) const {
+    const AtlasTexture& Texture(const AtlasTexture& fallback) const {
+        if (!customAtlas) return fallback;
+        if (customAtlas->Width() == 0 && !customAtlas->LoadMetadata(customTextureFile))
+            throw std::runtime_error("Could not load custom atlas for block " + name + ": " + customTextureFile);
+        return *customAtlas;
+    }
+
+    bool IsSeeThrough(const AtlasTexture& fallback) const {
         if (transparent || (model != BlockModel::Cube && model != BlockModel::Custom)) return true;
+        const AtlasTexture& texture = Texture(fallback);
+        if (customAtlas && model == BlockModel::Custom && !customModelVertices.empty())
+            return texture.HasTransparency();
         for (const FaceTile& tile : faceTiles)
             if (texture.TileHasTransparency(tile.x, tile.y)) return true;
         return false;
@@ -154,7 +190,9 @@ public:
         if (block.name.empty() || block.atlas == nullptr) {
             return false;
         }
-        return blocks_.emplace(block.blockID, block).second;
+        const bool inserted = blocks_.emplace(block.blockID, block).second;
+        if (inserted) ++revision_;
+        return inserted;
     }
 
     bool RegisterGroup(const BlockGroupData& group) {
@@ -162,7 +200,8 @@ public:
         return groups_.emplace(group.name, group).second;
     }
 
-    void Clear() { blocks_.clear(); groups_.clear(); }
+    void Clear() { blocks_.clear(); groups_.clear(); ++revision_; }
+    std::uint64_t Revision() const { return revision_; }
 
     const BlockData* Get(uint32_t blockID) const {
         const auto it = blocks_.find(blockID);
@@ -227,6 +266,7 @@ public:
     }
 
 private:
+    std::uint64_t revision_ = 0;
     std::unordered_map<uint32_t, BlockData> blocks_;
     std::unordered_map<std::string, BlockGroupData> groups_;
 };

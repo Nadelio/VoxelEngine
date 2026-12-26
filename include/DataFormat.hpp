@@ -111,4 +111,10 @@ namespace DataFormat {
     /// Parse a .data document from an in-memory string.
     std::optional<Document> ParseString(const std::string& source,
                                         std::string*       errorMsg = nullptr);
+
+    /// Load a registry file and its sibling directory of .data overrides.
+    /// Definitions are merged by id, and groups by name, in sorted path order.
+    std::optional<Document> ParseRegistryFile(const std::string& path,
+                                              const std::string& definition,
+                                              std::string* errorMsg = nullptr);
 }

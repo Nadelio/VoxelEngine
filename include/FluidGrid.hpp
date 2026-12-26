@@ -45,6 +45,7 @@ public:
     bool HasFluidInAABB(const glm::vec3& min, const glm::vec3& max) const;
 
     void VisitFluids(const std::function<void(glm::ivec3, uint32_t, uint8_t, bool)>& callback) const;
+    void VisitFluidChunks(const std::function<void(glm::ivec3)>& callback) const;
 
     void Clear();
     void MarkAllDirty();

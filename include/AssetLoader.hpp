@@ -1,6 +1,8 @@
 #pragma once
 
+#include <algorithm>
 #include <array>
+#include <cctype>
 #include <cmath>
 #include <cstdio>
 #include <filesystem>
@@ -11,6 +13,7 @@
 #include "AtlasTexture.hpp"
 #include "BiomeRegistry.hpp"
 #include "BlockModelLoader.hpp"
+#include "BlockModelConfig.hpp"
 #include "BlockRegistry.hpp"
 #include "DataFormat.hpp"
 #include "FluidRegistry.hpp"
@@ -47,8 +50,12 @@ inline bool ParseBlockDecayDirections(const DataFormat::Value& value, std::array
 // Parses a blocks.data file and registers all groups and block definitions
 // into `registry`. Returns false on failure.
 inline bool LoadBlocks(const std::string& path, const AtlasTexture* atlas, BlockRegistry& registry) {
-	const auto doc = DataFormat::ParseFile(path);
-	if(!doc) { return false; }
+	std::string parseError;
+	const auto doc = DataFormat::ParseRegistryFile(path, "block", &parseError);
+	if(!doc) {
+		std::fprintf(stderr, "Failed to parse blocks from '%s': %s\n", path.c_str(), parseError.c_str());
+		return false;
+	}
 
 	static constexpr std::array<const char*, 6> kFaceNames = {
 		"front", "back", "left", "right", "top", "bottom"
@@ -130,19 +137,51 @@ inline bool LoadBlocks(const std::string& path, const AtlasTexture* atlas, Block
 		const std::string name    = nameVal->AsString();
 		const bool        gravity = gravityVal->AsBool();
 
+		const DataFormat::Object* texture = &obj;
+		if(const auto* v = obj.Get("texture")) {
+			if(!v->IsObject()) {
+				std::fprintf(stderr, "Invalid texture for block %s; expected an object.\n", name.c_str());
+				return false;
+			}
+			for(const char* face : kFaceNames) {
+				if(obj.Get(face)) {
+					std::fprintf(stderr, "Block %s mixes nested and top-level texture faces.\n", name.c_str());
+					return false;
+				}
+			}
+			texture = &v->AsObject();
+			for(const auto& [key, value] : texture->entries) {
+				(void)value;
+				bool known = key == "custom_texture" || key == "material";
+				for(const char* face : kFaceNames) known = known || key == face;
+				if(!known) {
+					std::fprintf(stderr, "Invalid texture field %s for block %s.\n",
+					             key.c_str(), name.c_str());
+					return false;
+				}
+			}
+		}
 		FaceTileMap ftm{};
 		bool valid = true;
 		for(int i = 0; i < 6; ++i) {
-			const DataFormat::Value* faceVal = obj.Get(kFaceNames[i]);
+			const DataFormat::Value* faceVal = texture->Get(kFaceNames[i]);
 			if(!faceVal || !faceVal->IsArray()) { valid = false; break; }
 			const DataFormat::TypedArray& arr = faceVal->AsArray();
-			if(arr.elements.size() < 2) { valid = false; break; }
+			if(arr.elements.size() < 2 ||
+			   (texture != &obj && (arr.elemType != DataFormat::TypedArray::ElemType::Int ||
+			                        arr.elements.size() != 2))) { valid = false; break; }
 			const DataFormat::Value& fx = *arr.elements[0];
 			const DataFormat::Value& fy = *arr.elements[1];
 			if(!fx.IsInt() || !fy.IsInt()) { valid = false; break; }
 			ftm[i] = FaceTile{static_cast<int>(fx.AsInt()), static_cast<int>(fy.AsInt())};
 		}
-		if(!valid) { continue; }
+		if(!valid) {
+			if(texture != &obj) {
+				std::fprintf(stderr, "Invalid texture faces for block %s.\n", name.c_str());
+				return false;
+			}
+			continue;
+		}
 
 		BlockData blockDef;
 		blockDef.blockID           = id;
@@ -150,6 +189,138 @@ inline bool LoadBlocks(const std::string& path, const AtlasTexture* atlas, Block
 		blockDef.faceTiles         = ftm;
 		blockDef.atlas             = atlas;
 		blockDef.affectedByGravity = gravity;
+		auto readTexturePath = [&](const DataFormat::Object& source, const char* field,
+		                           std::string& destination) {
+			const auto* v = source.Get(field);
+			if(!v) return true;
+			if(!v->IsString() || v->AsString().empty()) {
+				std::fprintf(stderr, "Invalid %s for block %s; expected a nonempty path.\n",
+				             field, name.c_str());
+				return false;
+			}
+			destination = v->AsString();
+			return true;
+		};
+		const auto resolveTexturePath = [&](const std::string& value) {
+			std::filesystem::path texturePath(value);
+			if(texturePath.is_relative()) {
+				std::filesystem::path dataDir = std::filesystem::absolute(path).parent_path();
+				while(!dataDir.empty() && dataDir.filename() != "data") {
+					const auto parent = dataDir.parent_path();
+					if(parent == dataDir) break;
+					dataDir = parent;
+				}
+				const auto textureRoot = dataDir.filename() == "data" &&
+					dataDir.parent_path().filename() == "assets"
+					? dataDir.parent_path() / "textures"
+					: std::filesystem::path("assets") / "textures";
+				texturePath = textureRoot / texturePath;
+			}
+			return texturePath.lexically_normal().string();
+		};
+		if(!readTexturePath(*texture, "custom_texture", blockDef.customTexturePath)) return false;
+		if(!blockDef.customTexturePath.empty()) {
+			blockDef.customTextureFile = resolveTexturePath(blockDef.customTexturePath);
+			blockDef.customAtlas = std::make_shared<AtlasTexture>();
+		}
+		if(const auto* v = texture->Get("material")) {
+			if(!v->IsObject()) {
+				std::fprintf(stderr, "Invalid material for block %s; expected an object.\n", name.c_str());
+				return false;
+			}
+			const auto& material = v->AsObject();
+			for(const auto& [key, value] : material.entries) {
+				(void)value;
+				if(key != "emission_texture" && key != "metallic_texture" &&
+				   key != "roughness_texture") {
+					std::fprintf(stderr, "Invalid material field %s for block %s.\n",
+					             key.c_str(), name.c_str());
+					return false;
+				}
+			}
+			if(!readTexturePath(material, "emission_texture", blockDef.emissionTexturePath) ||
+			   !readTexturePath(material, "metallic_texture", blockDef.metallicTexturePath) ||
+			   !readTexturePath(material, "roughness_texture", blockDef.roughnessTexturePath)) return false;
+		}
+		if(!blockDef.emissionTexturePath.empty() || !blockDef.metallicTexturePath.empty() ||
+		   !blockDef.roughnessTexturePath.empty()) {
+			blockDef.materialTextures = std::make_shared<MaterialTextures>();
+			const std::array<std::string, 3> paths = {
+				blockDef.emissionTexturePath, blockDef.metallicTexturePath, blockDef.roughnessTexturePath
+			};
+			for(std::size_t i = 0; i < paths.size(); ++i) {
+				if(paths[i].empty()) continue;
+				blockDef.materialTextures->files[i] = resolveTexturePath(paths[i]);
+				blockDef.materialTextures->textures[i] = std::make_shared<AtlasTexture>();
+			}
+		}
+		if(const auto* value = obj.Get("emits_light")) {
+			if(!value->IsObject()) {
+				std::fprintf(stderr, "Invalid emits_light for block %s; expected an object.\n", name.c_str());
+				return false;
+			}
+			const auto& light = value->AsObject();
+			for(const auto& [key, field] : light.entries) {
+				(void)field;
+				if(key != "position" && key != "color" && key != "intensity" &&
+				   key != "range" && key != "flicker_period") {
+					std::fprintf(stderr, "Invalid emits_light field %s for block %s.\n", key.c_str(), name.c_str());
+					return false;
+				}
+			}
+			const auto number = [](const DataFormat::Value& v, float& result) {
+				if(!v.IsInt() && !v.IsFloat()) return false;
+				const double n = v.IsInt() ? static_cast<double>(v.AsInt()) : v.AsFloat();
+				if(!std::isfinite(n) || std::abs(n) > (std::numeric_limits<float>::max)()) return false;
+				result = static_cast<float>(n);
+				return std::isfinite(result);
+			};
+			const auto vector = [&](const DataFormat::Value* v, glm::vec3& result) {
+				if(!v || !v->IsArray()) return false;
+				const auto& a = v->AsArray();
+				if(a.elements.size() != 3 ||
+				   (a.elemType != DataFormat::TypedArray::ElemType::Float &&
+				    a.elemType != DataFormat::TypedArray::ElemType::Int)) return false;
+				return number(*a.elements[0], result.x) && number(*a.elements[1], result.y) &&
+				       number(*a.elements[2], result.z);
+			};
+			const auto interval = [&](const DataFormat::Value* v, glm::vec2& result) {
+				if(!v) return false;
+				if(v->IsFloatRange()) {
+					const auto& r = v->AsFloatRange();
+					if(!std::isfinite(r.lo) || !std::isfinite(r.hi) ||
+					   std::abs(r.lo) > (std::numeric_limits<float>::max)() ||
+					   std::abs(r.hi) > (std::numeric_limits<float>::max)()) return false;
+					result = {static_cast<float>(r.lo), static_cast<float>(r.hi)};
+				} else if(v->IsIntRange()) {
+					const auto& r = v->AsIntRange();
+					result = {static_cast<float>(r.lo), static_cast<float>(r.hi)};
+				} else {
+					if(!number(*v, result.x)) return false;
+					result.y = result.x;
+				}
+				return std::isfinite(result.x) && std::isfinite(result.y) && result.x <= result.y;
+			};
+			BlockLightEmission emission;
+			if(!vector(light.Get("position"), emission.position) ||
+			   !interval(light.Get("intensity"), emission.intensity) ||
+			   !interval(light.Get("range"), emission.range) ||
+			   emission.intensity.x < 0.0f || emission.range.x < 0.001f ||
+			   (light.Get("color") && (!vector(light.Get("color"), emission.color) ||
+			    glm::any(glm::lessThan(emission.color, glm::vec3(0.0f)))))) {
+				std::fprintf(stderr, "Invalid emits_light values for block %s.\n", name.c_str());
+				return false;
+			}
+			if(const auto* period = light.Get("flicker_period")) {
+				float seconds = 0.0f;
+				if(!number(*period, seconds) || seconds <= 0.0f) {
+					std::fprintf(stderr, "Invalid flicker_period for block %s.\n", name.c_str());
+					return false;
+				}
+				emission.flickerPeriod = seconds;
+			}
+			blockDef.emitsLight = emission;
+		}
 		if(const auto* v = obj.Get("friction"); v) {
 			if(v->IsFloat()) blockDef.friction = static_cast<float>(v->AsFloat());
 			else if(v->IsInt()) blockDef.friction = static_cast<float>(v->AsInt());
@@ -232,7 +403,31 @@ inline bool LoadBlocks(const std::string& path, const AtlasTexture* atlas, Block
 
 		blockDef.terrain = parseTerrain(obj);
 
-		if(const auto* v = obj.Get("model")) {
+		const DataFormat::Value* modelValue = obj.Get("model");
+		const DataFormat::Value* customModelValue = obj.Get("custom_model");
+		const bool nestedModel = modelValue && modelValue->IsObject();
+		if(nestedModel) {
+			if(customModelValue) {
+				std::fprintf(stderr, "Block %s has both nested and top-level custom_model.\n", name.c_str());
+				return false;
+			}
+			const auto& modelObject = modelValue->AsObject();
+			for(const auto& [key, value] : modelObject.entries) {
+				(void)value;
+				if(key != "type" && key != "custom_model") {
+					std::fprintf(stderr, "Invalid model field %s for block %s.\n",
+					             key.c_str(), name.c_str());
+					return false;
+				}
+			}
+			customModelValue = modelObject.Get("custom_model");
+			modelValue = modelObject.Get("type");
+			if(!modelValue) {
+				std::fprintf(stderr, "Block %s has a model object without a type.\n", name.c_str());
+				return false;
+			}
+		}
+		if(const auto* v = modelValue) {
 			if(v->IsArray() && v->AsArray().elemType != DataFormat::TypedArray::ElemType::Tag) {
 				std::fprintf(stderr, "Invalid model for block %s; expected a model tag.\n", name.c_str());
 				return false;
@@ -253,30 +448,121 @@ inline bool LoadBlocks(const std::string& path, const AtlasTexture* atlas, Block
 				return false;
 			}
 		}
-		if(const auto* v = obj.Get("custom_model"); v) {
+		if(const auto* v = customModelValue; v) {
 			if(!v->IsString() || v->AsString().empty()) {
 				std::fprintf(stderr, "Invalid custom_model for block %s; expected a nonempty path.\n", name.c_str());
 				return false;
 			}
 			blockDef.customModelPath = v->AsString();
 		}
+		std::vector<BlockModelNode> modelNodes;
+		bool modelHasAnimations = false;
 		if(blockDef.model == BlockModel::Custom) {
 			if(blockDef.customModelPath.empty()) {
 				std::fprintf(stderr, "Block %s uses a custom model but has no custom_model path.\n", name.c_str());
 				return false;
 			}
 			std::filesystem::path modelPath(blockDef.customModelPath);
-			if(modelPath.is_relative() && !std::filesystem::exists(modelPath))
+			if(modelPath.is_relative() && nestedModel) {
+				std::filesystem::path dataDir = std::filesystem::absolute(path).parent_path();
+				while(!dataDir.empty() && dataDir.filename() != "data") {
+					const auto parent = dataDir.parent_path();
+					if(parent == dataDir) break;
+					dataDir = parent;
+				}
+				if(dataDir.filename() == "data" && dataDir.parent_path().filename() == "assets")
+					modelPath = dataDir.parent_path() / "models" / modelPath;
+				else
+					modelPath = std::filesystem::path("assets") / "models" / modelPath;
+			} else if(modelPath.is_relative() && !std::filesystem::exists(modelPath)) {
 				modelPath = std::filesystem::path(path).parent_path() / modelPath;
+			}
 			std::string modelError;
 			if(!LoadBlockModel(modelPath.lexically_normal().string(),
-			                   blockDef.customModelVertices, modelError)) {
+			                   blockDef.customModelVertices, modelError, &modelNodes, &modelHasAnimations,
+			                   &blockDef.animatedModel)) {
 				std::fprintf(stderr, "Failed to load custom model for block %s from '%s': %s\n",
 				             name.c_str(), modelPath.string().c_str(), modelError.c_str());
 				return false;
 			}
 		} else if(!blockDef.customModelPath.empty()) {
 			std::fprintf(stderr, "Block %s has custom_model but does not use a custom model tag.\n", name.c_str());
+			return false;
+		}
+		std::filesystem::path dataDir = std::filesystem::absolute(path).parent_path();
+		while(!dataDir.empty() && dataDir.filename() != "data") {
+			const auto parent = dataDir.parent_path();
+			if(parent == dataDir) break;
+			dataDir = parent;
+		}
+		if(dataDir.filename() == "data") {
+			std::string modelName = name;
+			std::transform(modelName.begin(), modelName.end(), modelName.begin(),
+				[](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+			const std::filesystem::path modelComponent(modelName);
+			if(modelComponent.filename() != modelComponent || modelName == "." || modelName == "..") {
+				std::fprintf(stderr, "Invalid block name for model configuration: %s.\n", name.c_str());
+				return false;
+			}
+			const auto configPath = dataDir / "models" / "blocks" / modelName / (modelName + ".data");
+			std::error_code ec;
+			const bool exists = std::filesystem::exists(configPath, ec);
+			if(ec) {
+				std::fprintf(stderr, "Cannot inspect block model configuration '%s': %s\n",
+				             configPath.string().c_str(), ec.message().c_str());
+				return false;
+			}
+			if(exists) {
+				std::string configError;
+				const auto configDoc = DataFormat::ParseFile(configPath.string(), &configError);
+				if(!configDoc || !ParseBlockModelConfig(*configDoc, modelNodes, blockDef.modelConfig, configError)) {
+					std::fprintf(stderr, "Invalid block model configuration '%s': %s\n",
+					             configPath.string().c_str(), configError.c_str());
+					return false;
+				}
+			}
+		}
+		if(modelHasAnimations) {
+			if(blockDef.modelConfig.rootBone.empty()) {
+				std::fprintf(stderr, "Animated block model %s requires a root_bone.\n", name.c_str());
+				return false;
+			}
+			for(const auto& [state, setting] : blockDef.modelConfig.animation.states) {
+				if(!blockDef.animatedModel->clips.count(setting.clip)) {
+					std::fprintf(stderr, "Block %s state %s references missing clip %s.\n",
+					             name.c_str(), state.c_str(), setting.clip.c_str());
+					return false;
+				}
+			}
+			for(const auto& [from, destinations] : blockDef.modelConfig.animation.transitions) {
+				if(!blockDef.modelConfig.animation.states.count(from)) {
+					std::fprintf(stderr, "Block %s has an unknown transition source %s.\n",
+					             name.c_str(), from.c_str());
+					return false;
+				}
+				for(const auto& [to, clip] : destinations) {
+					if(!blockDef.modelConfig.animation.states.count(to) ||
+					   !blockDef.animatedModel->clips.count(clip)) {
+						std::fprintf(stderr, "Block %s has an invalid animation transition %s to %s.\n",
+						             name.c_str(), from.c_str(), to.c_str());
+						return false;
+					}
+				}
+				BlockAnimationPlayer restPose;
+				restPose.Reset(blockDef.animatedModel, blockDef.modelConfig.animation, false);
+				blockDef.customModelVertices = restPose.Vertices();
+				if(blockDef.emitsLight) {
+					try {
+						(void)restPose.NodeDelta(blockDef.modelConfig.rootNode);
+					} catch(const std::runtime_error& e) {
+						std::fprintf(stderr, "Animated emitter %s has an invalid root: %s\n", name.c_str(), e.what());
+						return false;
+					}
+				}
+			}
+		} else if(!blockDef.modelConfig.animation.states.empty() ||
+		          !blockDef.modelConfig.animation.transitions.empty()) {
+			std::fprintf(stderr, "Block %s configures animations but has no animated model.\n", name.c_str());
 			return false;
 		}
 
@@ -469,8 +755,12 @@ inline bool LoadBlocks(const std::string& path, const AtlasTexture* atlas, Block
 
 // Parses a biomes.data file and populates `registry`. Returns false on failure or empty result.
 inline bool LoadBiomes(const std::string& path, BiomeRegistry& registry) {
-	const auto doc = DataFormat::ParseFile(path);
-	if (!doc) return false;
+	std::string error;
+	const auto doc = DataFormat::ParseRegistryFile(path, "biome", &error);
+	if (!doc) {
+		std::fprintf(stderr, "Failed to parse biomes from '%s': %s\n", path.c_str(), error.c_str());
+		return false;
+	}
 	registry.Clear();
 	for (const auto& [key, val] : doc->entries) {
 		if (key != "biome" || !val.IsObject()) continue;
@@ -495,8 +785,17 @@ inline bool LoadBiomes(const std::string& path, BiomeRegistry& registry) {
 // into `registry`. Returns false on failure.
 inline bool LoadFluids(const std::string& path, const AtlasTexture* atlas,
 					   FluidRegistry& registry, uint32_t blockIDOffset = 0) {
-	const auto doc = DataFormat::ParseFile(path);
-	if (!doc) { return false; }
+	std::string error;
+	const auto doc = DataFormat::ParseRegistryFile(path, "fluid", &error);
+	if (!doc) {
+		std::fprintf(stderr, "Failed to parse fluids from '%s': %s\n", path.c_str(), error.c_str());
+		return false;
+	}
+	if (!registry.Fluids().empty() && registry.IDOffset() != blockIDOffset) {
+		std::fprintf(stderr, "Cannot load fluids with a different ID offset into an existing registry.\n");
+		return false;
+	}
+	registry.SetIDOffset(blockIDOffset);
 
 	static constexpr std::array<const char*, 6> kFaceNames = {
 		"front", "back", "left", "right", "top", "bottom"
@@ -532,11 +831,11 @@ inline bool LoadFluids(const std::string& path, const AtlasTexture* atlas,
 		if (!idVal || !nameVal || !idVal->IsInt() || !nameVal->IsString()) continue;
 
 		FluidData fd;
-		const uint64_t localFluidID = idVal->AsInt();
-		if(localFluidID < 0 || localFluidID > UINT32_MAX ||
+		const int64_t localFluidID = idVal->AsInt();
+		if(localFluidID < 0 || static_cast<uint64_t>(localFluidID) > UINT32_MAX ||
 		   static_cast<uint64_t>(blockIDOffset) + static_cast<uint64_t>(localFluidID) > UINT32_MAX) {
 			std::fprintf(stderr, "Fluid ID out of range for block offset %u.\n", blockIDOffset);
-			continue;
+			return false;
 		}
 		fd.fluidID = blockIDOffset + static_cast<uint32_t>(localFluidID);
 		fd.name    = nameVal->AsString();
@@ -566,8 +865,8 @@ inline bool LoadFluids(const std::string& path, const AtlasTexture* atlas,
 			fd.faceTiles[i] = FaceTile{ static_cast<int>(fx.AsInt()), static_cast<int>(fy.AsInt()) };
 		}
 		if (!tilesValid) {
-			std::fprintf(stderr, "Warning: fluid '%s' has invalid texture_map; skipping.\n", fd.name.c_str());
-			continue;
+			std::fprintf(stderr, "Fluid '%s' has invalid texture_map.\n", fd.name.c_str());
+			return false;
 		}
 
 		// Interaction entries
@@ -581,13 +880,20 @@ inline bool LoadFluids(const std::string& path, const AtlasTexture* atlas,
 			if (const auto* v = eo.Get("change_to"); v && v->IsString())
 				entry.changeTo = v->AsString();
 
-			if (const auto* v = eo.Get("fluid"); v && v->IsString()) {
+			auto readTarget = [](const DataFormat::Value* v, std::string& target) {
+				if (!v) return false;
+				if (v->IsString()) target = v->AsString();
+				else if (v->IsInt() && v->AsInt() >= 0 &&
+				         static_cast<uint64_t>(v->AsInt()) <= UINT32_MAX)
+					target = std::to_string(v->AsInt());
+				else return false;
+				return true;
+			};
+			if (readTarget(eo.Get("fluid"), entry.targetName)) {
 				entry.targetType = FluidInteractionEntry::TargetType::Fluid;
-				entry.targetName = v->AsString();
 				fd.interactions.push_back(entry);
-			} else if (const auto* v = eo.Get("block"); v && v->IsString()) {
+			} else if (readTarget(eo.Get("block"), entry.targetName)) {
 				entry.targetType = FluidInteractionEntry::TargetType::Block;
-				entry.targetName = v->AsString();
 				fd.interactions.push_back(entry);
 			} else if (const auto* v = eo.Get("group"); v && v->IsTag()) {
 				entry.targetType = FluidInteractionEntry::TargetType::Group;
@@ -663,6 +969,7 @@ inline bool LoadFluids(const std::string& path, const AtlasTexture* atlas,
 
 		if (!registry.Register(fd)) {
 			std::fprintf(stderr, "Fluid registration failed for ID %u (%s).\n", fd.fluidID, fd.name.c_str());
+			return false;
 		}
 	}
 	return !registry.Fluids().empty();

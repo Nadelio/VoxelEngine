@@ -27,7 +27,7 @@ Update: me (the dumbass) and contributors (<3)*
 ## Dependencies
 - C++17
 - Clang Compiler v19.0.0 <=
-- OpenGL 3.3
+- OpenGL 4.0
 - GLAD (included in repository)
 - SDL3 (both the runtime and the dev kit are handled by [CMakeLists.txt](CMakeLists.txt))
 - GLM 1.0.3

@@ -414,6 +414,7 @@ bool PlayerModel::LoadModelConfig(const std::string& configPath) {
 }
 
 bool PlayerModel::Initialize() {
+    ++shadowRevision_;
     if(!LoadGLFunctions()) {
         SDL_Log("PlayerModel: failed to resolve required OpenGL functions.");
         return false;
@@ -479,7 +480,9 @@ bool PlayerModel::LoadCape(const std::string& capePath) {
             return false;
         }
     }
-    return capeModel_.LoadCape(capePath);
+    const bool loaded = capeModel_.LoadCape(capePath);
+    if (loaded) ++shadowRevision_;
+    return loaded;
 }
 
 bool PlayerModel::HasCape() const {
@@ -487,6 +490,7 @@ bool PlayerModel::HasCape() const {
 }
 
 void PlayerModel::SetCapeEnabled(bool enabled) {
+    if (capeEnabled_ != enabled) ++shadowRevision_;
     capeEnabled_ = enabled;
 }
 
@@ -693,7 +697,9 @@ void PlayerModel::Draw(
     const glm::mat4& lightSpaceMatrix,
     const Physics::Entity& player,
     const glm::vec3& cameraForward,
-    bool firstPerson
+    bool firstPerson,
+    const LightingRenderer* lightingRenderer,
+    const LightingFrame* lightingFrame
 ) const {
     static bool loggedMissingTexture = false;
     static bool loggedMissingShader = false;
@@ -780,14 +786,17 @@ void PlayerModel::Draw(
     skinShader.SetInt("uShadowMap", 1);
     skinShader.SetInt("uReceiveShadows", 1);
     skinShader.SetMat4("uLightSpaceMatrix", glm::value_ptr(lightSpaceMatrix));
-    skinShader.SetVec3("uSunDirection", 0.45f, 1.0f, 0.30f);
-    skinShader.SetVec3("uSunColor", 0.95f, 0.93f, 0.90f);
-    skinShader.SetVec3("uAmbientColor", 0.32f, 0.35f, 0.40f);
-    const glm::vec3 pointPos = player.position + glm::vec3(0.0f, 0.9f, 0.0f);
-    skinShader.SetVec3("uPointLightPos", pointPos.x, pointPos.y, pointPos.z);
-    skinShader.SetVec3("uPointLightColor", 0.0f, 0.0f, 0.0f);
-    skinShader.SetFloat("uPointLightRange", 1.0f);
-    skinShader.SetFloat("uPointLightIntensity", 0.0f);
+    if (lightingRenderer && lightingFrame) {
+        lightingRenderer->Apply(skinShader, *lightingFrame);
+        // Preserve the player's previous ambient balance.
+        const glm::vec3 ambient = glm::max(lightingFrame->environment.ambientColor - glm::vec3(0.04f), glm::vec3(0));
+        skinShader.SetVec3("uAmbientColor", ambient.x, ambient.y, ambient.z);
+    } else {
+        LightingRenderer::ApplyUnlit(skinShader);
+        skinShader.SetVec3("uSunDirection", 0.45f, 1.0f, 0.30f);
+        skinShader.SetVec3("uSunColor", 0.95f, 0.93f, 0.90f);
+        skinShader.SetVec3("uAmbientColor", 0.32f, 0.35f, 0.40f);
+    }
 
     std::vector<glm::mat4> localTransforms;
     std::vector<glm::mat4> globalTransforms;
@@ -892,14 +901,22 @@ void PlayerModel::Draw(
     }
 }
 
-void PlayerModel::DrawShadow(
-    Shader& shadowShader,
-    const glm::mat4& lightSpaceMatrix,
+void PlayerModel::PrepareShadow(
     const Physics::Entity& player,
     const glm::vec3& cameraForward,
     bool firstPerson
-) const {
+) {
+    const std::vector<ShadowNode> previousNodes = std::move(shadowNodes_);
+    const bool previousCapeReady = shadowCapeReady_;
+    const glm::mat4 previousCapeTransform = shadowCapeTransform_;
+    const float previousCapeFlap = shadowCapeFlap_;
+    const float previousCapeLean = shadowCapeLean_;
+    const float previousCapeLean2 = shadowCapeLean2_;
+    shadowNodes_.clear();
+    shadowCapeReady_ = false;
+    shadowBoundsValid_ = false;
     if(!initialized_) {
+        if (!previousNodes.empty() || previousCapeReady) ++shadowRevision_;
         return;
     }
 
@@ -916,8 +933,6 @@ void PlayerModel::DrawShadow(
     std::vector<glm::mat4> globalTransforms;
     BuildAnimatedNodeTransforms(localTransforms, globalTransforms);
 
-    shadowShader.Use();
-
     constexpr std::size_t kMaxSkinJoints = 64;
     for(std::size_t nodeIndex = 0; nodeIndex < nodes_.size(); ++nodeIndex) {
         const Node& node = nodes_[nodeIndex];
@@ -925,12 +940,7 @@ void PlayerModel::DrawShadow(
             continue;
         }
 
-        const glm::mat4 model = root * globalTransforms[nodeIndex];
-        const glm::mat4 lightMvp = lightSpaceMatrix * model;
-        shadowShader.SetMat4("uLightMVP", glm::value_ptr(lightMvp));
-
         std::vector<glm::mat4> jointMatrices;
-        bool canSkin = false;
         if(node.skin >= 0 && node.skin < static_cast<int>(skins_.size())) {
             const Skin& skin = skins_[static_cast<std::size_t>(node.skin)];
             const std::size_t jointCount = std::min(kMaxSkinJoints, skin.joints.size());
@@ -947,17 +957,94 @@ void PlayerModel::DrawShadow(
                     const glm::mat4 invMeshGlobal = glm::inverse(globalTransforms[nodeIndex]);
                     jointMatrices[j] = invMeshGlobal * globalTransforms[static_cast<std::size_t>(jointNode)] * invBind;
                 }
-                canSkin = true;
             }
         }
 
-        const Mesh& mesh = meshes_[static_cast<std::size_t>(node.mesh)];
+        shadowNodes_.push_back({static_cast<std::size_t>(node.mesh), root * globalTransforms[nodeIndex],
+                                std::move(jointMatrices)});
+    }
+
+    if(capeEnabled_ && capeModel_.IsLoaded() && capeAnchorNode_ >= 0 && static_cast<size_t>(capeAnchorNode_) < globalTransforms.size()) {
+        shadowCapeTransform_ = root * globalTransforms[capeAnchorNode_];
+        shadowCapeReady_ = true;
+        shadowCapeFlap_ = capeFlap_;
+        shadowCapeLean_ = capeLean_;
+        shadowCapeLean2_ = capeLean2_;
+    }
+    bool changed = previousNodes.size() != shadowNodes_.size() ||
+                   previousCapeReady != shadowCapeReady_;
+    if (shadowCapeReady_) {
+        changed = changed || previousCapeTransform != shadowCapeTransform_ ||
+                  previousCapeFlap != shadowCapeFlap_ || previousCapeLean != shadowCapeLean_ ||
+                  previousCapeLean2 != shadowCapeLean2_;
+    }
+    for (std::size_t i = 0; !changed && i < shadowNodes_.size(); ++i) {
+        changed = previousNodes[i].mesh != shadowNodes_[i].mesh ||
+                  previousNodes[i].model != shadowNodes_[i].model ||
+                  previousNodes[i].joints != shadowNodes_[i].joints;
+    }
+    if (changed) ++shadowRevision_;
+
+    if (shadowCapeReady_) return;
+    bool haveVertex = false;
+    for (const ShadowNode& node : shadowNodes_) {
+        for (const PrimitiveGpu& primitive : meshes_[node.mesh].primitives) {
+            if (primitive.vao == 0 || primitive.indexCount <= 0) continue;
+            const auto& vertices = primitive.shadowVertices;
+            if (vertices.empty() || vertices.size() % 13 != 0) return;
+            for (std::size_t i = 0; i + 12 < vertices.size(); i += 13) {
+                glm::vec4 position(vertices[i], vertices[i + 1], vertices[i + 2], 1.0f);
+                if (primitive.hasSkinning && !node.joints.empty()) {
+                    glm::vec4 skinned(0.0f);
+                    for (int j = 0; j < 4; ++j) {
+                        const std::size_t joint = std::min(
+                            static_cast<std::size_t>(vertices[i + 5 + j] + 0.5f),
+                            node.joints.size() - 1);
+                        skinned += (node.joints[joint] * position) * vertices[i + 9 + j];
+                    }
+                    position = skinned;
+                }
+                const glm::vec4 world = node.model * position;
+                if (!std::isfinite(world.x) || !std::isfinite(world.y) ||
+                    !std::isfinite(world.z) || !std::isfinite(world.w) || world.w <= 0.00001f)
+                    return;
+                const glm::vec3 point = glm::vec3(world) / world.w;
+                if (!haveVertex) {
+                    shadowBoundsMin_ = shadowBoundsMax_ = point;
+                    haveVertex = true;
+                } else {
+                    shadowBoundsMin_ = glm::min(shadowBoundsMin_, point);
+                    shadowBoundsMax_ = glm::max(shadowBoundsMax_, point);
+                }
+            }
+        }
+    }
+    if (haveVertex) {
+        shadowBoundsMin_ -= glm::vec3(0.02f);
+        shadowBoundsMax_ += glm::vec3(0.02f);
+        shadowBoundsValid_ = true;
+    }
+}
+
+bool PlayerModel::ShadowMayIntersect(const glm::vec3& position, float range) const {
+    if (!shadowBoundsValid_) return true;
+    const glm::vec3 closest = glm::clamp(position, shadowBoundsMin_, shadowBoundsMax_);
+    const glm::vec3 delta = closest - position;
+    return glm::dot(delta, delta) <= range * range;
+}
+
+void PlayerModel::DrawShadow(Shader& shadowShader, const glm::mat4& lightSpaceMatrix) const {
+    shadowShader.Use();
+    for (const ShadowNode& node : shadowNodes_) {
+        const glm::mat4 lightMvp = lightSpaceMatrix * node.model;
+        shadowShader.SetMat4("uLightMVP", glm::value_ptr(lightMvp));
+        const Mesh& mesh = meshes_[node.mesh];
         for(const PrimitiveGpu& primitive : mesh.primitives) {
-            const bool useSkinning = canSkin && primitive.hasSkinning;
+            const bool useSkinning = !node.joints.empty() && primitive.hasSkinning;
             shadowShader.SetInt("uUseSkinning", useSkinning ? 1 : 0);
             if(useSkinning) {
-                shadowShader.SetInt("uJointCount", static_cast<int>(jointMatrices.size()));
-                shadowShader.SetMat4Array("uJointMatrices", glm::value_ptr(jointMatrices[0]), jointMatrices.size());
+                shadowShader.SetInt("uJointCount", static_cast<int>(node.joints.size()));
+                shadowShader.SetMat4Array("uJointMatrices", glm::value_ptr(node.joints[0]), node.joints.size());
             } else {
                 shadowShader.SetInt("uJointCount", 0);
             }
@@ -970,15 +1057,14 @@ void PlayerModel::DrawShadow(
         pglBindVertexArray(0);
     }
 
-    if(capeEnabled_ && capeModel_.IsLoaded() && capeAnchorNode_ >= 0 && static_cast<size_t>(capeAnchorNode_) < globalTransforms.size()) {
-        const glm::mat4 capeAnchorTransform = root * globalTransforms[capeAnchorNode_];
+    if(shadowCapeReady_) {
         capeModel_.DrawShadow(
             shadowShader,
             lightSpaceMatrix,
-            capeAnchorTransform,
-            capeFlap_,
-            capeLean_,
-            capeLean2_
+            shadowCapeTransform_,
+            shadowCapeFlap_,
+            shadowCapeLean_,
+            shadowCapeLean2_
         );
     }
 }
@@ -1313,6 +1399,7 @@ bool PlayerModel::LoadGltf(const std::string& modelPath) {
             PrimitiveGpu gpu;
             gpu.hasSkinning = hasSkinning;
             gpu.indexCount = static_cast<GLsizei>(indices.size());
+            gpu.shadowVertices = interleaved;
 
             pglGenVertexArrays(1, &gpu.vao);
             pglGenBuffers(1, &gpu.vbo);
