@@ -189,7 +189,7 @@ int main(int argc, char** argv) {
 	const std::string wireframeVertShaderPath = ResolveAssetPath("assets/shaders/wireframe.vert"sv);
 	const std::string wireframeFragShaderPath = ResolveAssetPath("assets/shaders/wireframe.frag"sv);
 	const std::string blockAtlasPNGPath       = ResolveAssetPath("assets/textures/block_atlas.png"sv);
-	const std::string itemAtlasPNGPath        = ResolveAssetPath("assets/item_atlas.png"sv);
+	const std::string itemAtlasPNGPath        = ResolveAssetPath("assets/textures/item_atlas.png"sv);
 	const std::string defaultSkinPath         = ResolveAssetPath("assets/textures/skins/Debug.png"sv);
 	const std::string physicsConstantsPath    = ResolveAssetPath("assets/data/physics_constants.data"sv);
 	const std::string blocksDataPath          = ResolveAssetPath("assets/data/blocks.data"sv);
@@ -226,7 +226,7 @@ int main(int argc, char** argv) {
 	AtlasTexture itemAtlas;
 	if(!itemAtlas.LoadFromFile(itemAtlasPNGPath)) {
 		std::fprintf(stderr, "Tried item atlas PNG at: %s\n", itemAtlasPNGPath.c_str());
-		std::fprintf(stderr, "Item atlas load failed. Add assets/item_atlas.png.\n");
+		std::fprintf(stderr, "Item atlas load failed. Add assets/textures/item_atlas.png.\n");
 		quit(1);
 	}
 

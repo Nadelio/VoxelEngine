@@ -21,10 +21,10 @@ set(VOXEL_LIBRARIES_ROOT "${VOXEL_USER_HOME}/Libraries" CACHE PATH "Base folder 
 
 find_package(OpenGL REQUIRED)
 
+set(SDL3_ROOT "${VOXEL_LIBRARIES_ROOT}/SDL" CACHE PATH "Path to an SDL3 installation or source tree")
 find_package(SDL3 CONFIG QUIET)
 
 if(NOT TARGET SDL3::SDL3)
-    set(SDL3_ROOT "${VOXEL_LIBRARIES_ROOT}/SDL" CACHE PATH "Path to local SDL3 SDK root")
     set(SDL3_LINK_TARGET "")
     set(SDL3_SOURCE_ROOT "${SDL3_ROOT}")
 
@@ -51,37 +51,72 @@ if(NOT TARGET SDL3::SDL3)
     endif()
 
     if(NOT SDL3_LINK_TARGET)
-        find_path(SDL3_INCLUDE_DIR
-            NAMES SDL3/SDL.h
-            PATHS
-                "${SDL3_ROOT}/include"
-        )
+        set(SDL_SHARED ON CACHE BOOL "Build the SDL3 shared library" FORCE)
+        set(SDL_STATIC OFF CACHE BOOL "Build the SDL3 static library" FORCE)
+        set(SDL_TEST_LIBRARY OFF CACHE BOOL "Build the SDL3 test library" FORCE)
+        set(SDL_TESTS OFF CACHE BOOL "Build the SDL3 tests" FORCE)
+        set(SDL_EXAMPLES OFF CACHE BOOL "Build the SDL3 examples" FORCE)
 
-        find_library(SDL3_LIBRARY
-            NAMES SDL3 SDL3-static
-            PATHS
-                "${SDL3_ROOT}/lib"
-                "${SDL3_ROOT}/lib/x64"
+        FetchContent_Declare(
+            SDL3
+            GIT_REPOSITORY https://github.com/libsdl-org/SDL.git
+            GIT_TAG 4efb4a0d95e8187a77f2574d197e6843e483c5bf
+            GIT_SHALLOW TRUE
         )
+        FetchContent_MakeAvailable(SDL3)
 
-        if(SDL3_INCLUDE_DIR AND SDL3_LIBRARY)
-            add_library(SDL3::SDL3 UNKNOWN IMPORTED)
-            set_target_properties(SDL3::SDL3 PROPERTIES
-                IMPORTED_LOCATION "${SDL3_LIBRARY}"
-                INTERFACE_INCLUDE_DIRECTORIES "${SDL3_INCLUDE_DIR}"
-            )
+        if(TARGET SDL3::SDL3)
             set(SDL3_LINK_TARGET SDL3::SDL3)
+        elseif(TARGET SDL3-shared)
+            set(SDL3_LINK_TARGET SDL3-shared)
+        else()
+            message(FATAL_ERROR "SDL3 was downloaded but did not provide a supported CMake target.")
         endif()
-    endif()
-
-    if(NOT SDL3_LINK_TARGET)
-        message(FATAL_ERROR
-            "SDL3 was not found. Use vcpkg, provide an SDL3 SDK, or point SDL3_ROOT to an SDL3 source tree.\n"
-            "Current SDL3_ROOT='${SDL3_ROOT}'."
-        )
     endif()
 else()
     set(SDL3_LINK_TARGET SDL3::SDL3)
+endif()
+
+set(SDL3_RUNTIME_TARGET "")
+foreach(SDL3_TARGET_CANDIDATE SDL3-shared SDL3::SDL3-shared "${SDL3_LINK_TARGET}")
+    if(TARGET "${SDL3_TARGET_CANDIDATE}")
+        get_target_property(SDL3_ALIASED_TARGET "${SDL3_TARGET_CANDIDATE}" ALIASED_TARGET)
+        if(SDL3_ALIASED_TARGET)
+            set(SDL3_ACTUAL_TARGET "${SDL3_ALIASED_TARGET}")
+        else()
+            set(SDL3_ACTUAL_TARGET "${SDL3_TARGET_CANDIDATE}")
+        endif()
+
+        get_target_property(SDL3_TARGET_TYPE "${SDL3_ACTUAL_TARGET}" TYPE)
+        if(SDL3_TARGET_TYPE STREQUAL "SHARED_LIBRARY" OR SDL3_TARGET_TYPE STREQUAL "MODULE_LIBRARY")
+            set(SDL3_RUNTIME_TARGET "${SDL3_ACTUAL_TARGET}")
+            break()
+        endif()
+    endif()
+endforeach()
+
+set(GLM_ROOT "${VOXEL_LIBRARIES_ROOT}/glm-1.0.3" CACHE PATH "Path to glm root folder")
+if(NOT EXISTS "${GLM_ROOT}/glm/glm.hpp")
+    FetchContent_Declare(
+        glm
+        GIT_REPOSITORY https://github.com/g-truc/glm.git
+        GIT_TAG 8d1fd52e5ab5590e2c81768ace50c72bae28f2ed
+        GIT_SHALLOW TRUE
+    )
+    FetchContent_MakeAvailable(glm)
+    set(GLM_ROOT "${glm_SOURCE_DIR}")
+endif()
+
+set(STB_ROOT "${VOXEL_LIBRARIES_ROOT}/stb_image" CACHE PATH "Path to stb root folder")
+if(NOT EXISTS "${STB_ROOT}/stb_image.h")
+    FetchContent_Declare(
+        stb
+        GIT_REPOSITORY https://github.com/nothings/stb.git
+        GIT_TAG 21866938dc8288aec83f31bb02e655a0d3847cd7
+        GIT_SHALLOW TRUE
+    )
+    FetchContent_MakeAvailable(stb)
+    set(STB_ROOT "${stb_SOURCE_DIR}")
 endif()
 
 add_executable(VoxelEngine
@@ -119,9 +154,6 @@ add_executable(VoxelEngine
     src/WorldSession.cpp
 )
 
-set(GLM_ROOT "${VOXEL_LIBRARIES_ROOT}/glm-1.0.3" CACHE PATH "Path to glm root folder")
-set(STB_ROOT "${VOXEL_LIBRARIES_ROOT}/stb_image" CACHE PATH "Path to stb root folder")
-
 if(NOT EXISTS "${GLM_ROOT}/glm/glm.hpp")
     message(FATAL_ERROR "glm not found at '${GLM_ROOT}'. Expected ${GLM_ROOT}/glm/glm.hpp")
 endif()
@@ -133,6 +165,7 @@ endif()
 FetchContent_Declare(
     imgui_src
     URL https://github.com/ocornut/imgui/archive/refs/tags/v1.92.7.zip
+    DOWNLOAD_EXTRACT_TIMESTAMP TRUE
 )
 FetchContent_MakeAvailable(imgui_src)
 
@@ -140,11 +173,9 @@ FetchContent_Declare(
     tinygltf
     GIT_REPOSITORY https://github.com/syoyo/tinygltf.git
     GIT_TAG v2.9.0
+    SOURCE_SUBDIR cmake-no-add-subdirectory
 )
-FetchContent_GetProperties(tinygltf)
-if(NOT tinygltf_POPULATED)
-    FetchContent_Populate(tinygltf)
-endif()
+FetchContent_MakeAvailable(tinygltf)
 
 set(IMGUI_REQUIRED_SOURCES
     "${imgui_src_SOURCE_DIR}/imgui.cpp"
@@ -376,6 +407,15 @@ if(WIN32)
     target_link_libraries(VoxelEngine PRIVATE ole32 shell32)
 endif()
 
+if(MINGW)
+    target_link_options(VoxelEngine PRIVATE -static-libgcc -static-libstdc++)
+    get_filename_component(MINGW_COMPILER_DIR "${CMAKE_CXX_COMPILER}" DIRECTORY)
+    set(MINGW_WINPTHREAD_DLL "${MINGW_COMPILER_DIR}/libwinpthread-1.dll")
+    if(NOT EXISTS "${MINGW_WINPTHREAD_DLL}")
+        message(FATAL_ERROR "The MinGW runtime libwinpthread-1.dll was not found.")
+    endif()
+endif()
+
 if(CMAKE_CXX_COMPILER_ID MATCHES "Clang")
     target_compile_options(VoxelEngine PRIVATE
         -Wno-language-extension-token
@@ -383,72 +423,34 @@ if(CMAKE_CXX_COMPILER_ID MATCHES "Clang")
     )
 endif()
 
-if(WIN32)
-    set(SDL3_RUNTIME_DLL "${VOXEL_LIBRARIES_ROOT}/SDL/SDL3.dll" CACHE FILEPATH "Path to SDL3.dll for standalone/runtime copy")
-elseif(APPLE)
-    set(SDL3_RUNTIME_DYLIB "${VOXEL_LIBRARIES_ROOT}/SDL/libSDL3.dylib" CACHE FILEPATH "Path to libSDL3.dylib for standalone/runtime copy")
+if(APPLE)
     set_target_properties(VoxelEngine PROPERTIES
         BUILD_RPATH "@loader_path"
         INSTALL_RPATH "@loader_path"
     )
 elseif(UNIX)
-    set(SDL3_RUNTIME_SO "${VOXEL_LIBRARIES_ROOT}/SDL/libSDL3.so" CACHE FILEPATH "Path to libSDL3.so for standalone/runtime copy")
     set_target_properties(VoxelEngine PROPERTIES
         BUILD_RPATH "$ORIGIN"
         INSTALL_RPATH "$ORIGIN"
     )
 endif()
 
-if(WIN32)
-    if(TARGET SDL3-shared)
-        add_custom_command(TARGET VoxelEngine POST_BUILD
-            COMMAND ${CMAKE_COMMAND} -E copy_if_different
-                "$<TARGET_FILE:SDL3-shared>"
-                "$<TARGET_FILE_DIR:VoxelEngine>/SDL3.dll"
-            COMMENT "Copying SDL3.dll to output directory"
-        )
-    elseif(EXISTS "${SDL3_RUNTIME_DLL}")
-        add_custom_command(TARGET VoxelEngine POST_BUILD
-            COMMAND ${CMAKE_COMMAND} -E copy_if_different
-                "${SDL3_RUNTIME_DLL}"
-                "$<TARGET_FILE_DIR:VoxelEngine>/SDL3.dll"
-            COMMENT "Copying SDL3.dll to output directory"
-        )
-    else()
-        message(STATUS "SDL3 runtime DLL not found at '${SDL3_RUNTIME_DLL}'.")
-        message(STATUS "If needed, set -DSDL3_RUNTIME_DLL=/full/path/to/SDL3.dll")
-    endif()
-elseif(APPLE)
-    if(TARGET SDL3-shared)
-        add_custom_command(TARGET VoxelEngine POST_BUILD
-            COMMAND ${CMAKE_COMMAND} -E copy_if_different
-                "$<TARGET_FILE:SDL3-shared>"
-                "$<TARGET_FILE_DIR:VoxelEngine>/libSDL3.dylib"
-            COMMENT "Copying libSDL3.dylib to output directory"
-        )
-    elseif(EXISTS "${SDL3_RUNTIME_DYLIB}")
-        add_custom_command(TARGET VoxelEngine POST_BUILD
-            COMMAND ${CMAKE_COMMAND} -E copy_if_different
-                "${SDL3_RUNTIME_DYLIB}"
-                "$<TARGET_FILE_DIR:VoxelEngine>/libSDL3.dylib"
-            COMMENT "Copying libSDL3.dylib to output directory"
-        )
-    else()
-        message(STATUS "SDL3 runtime dylib not found at '${SDL3_RUNTIME_DYLIB}'.")
-        message(STATUS "If needed, set -DSDL3_RUNTIME_DYLIB=/full/path/to/libSDL3.dylib")
-    endif()
-elseif(UNIX)
-    if(EXISTS "${SDL3_RUNTIME_SO}")
-        add_custom_command(TARGET VoxelEngine POST_BUILD
-            COMMAND ${CMAKE_COMMAND} -E copy_if_different
-                "${SDL3_RUNTIME_SO}"
-                "$<TARGET_FILE_DIR:VoxelEngine>/libSDL3.so"
-            COMMENT "Copying libSDL3.so to output directory"
-        )
-    else()
-        message(STATUS "SDL3 runtime SO not found at '${SDL3_RUNTIME_SO}'.")
-        message(STATUS "If needed, set -DSDL3_RUNTIME_SO=/full/path/to/libSDL3.so")
-    endif()
+if(SDL3_RUNTIME_TARGET)
+    add_custom_command(TARGET VoxelEngine POST_BUILD
+        COMMAND ${CMAKE_COMMAND} -E copy_if_different
+            "$<TARGET_FILE:${SDL3_RUNTIME_TARGET}>"
+            "$<TARGET_FILE_DIR:VoxelEngine>/$<TARGET_FILE_NAME:${SDL3_RUNTIME_TARGET}>"
+        COMMENT "Copying the linked SDL3 runtime to the output directory"
+    )
+endif()
+
+if(MINGW_WINPTHREAD_DLL)
+    add_custom_command(TARGET VoxelEngine POST_BUILD
+        COMMAND ${CMAKE_COMMAND} -E copy_if_different
+            "${MINGW_WINPTHREAD_DLL}"
+            "$<TARGET_FILE_DIR:VoxelEngine>/libwinpthread-1.dll"
+        COMMENT "Copying the MinGW threading runtime to the output directory"
+    )
 endif()
 
 add_custom_command(TARGET VoxelEngine POST_BUILD
@@ -471,44 +473,21 @@ add_custom_target(standalone
     COMMENT "Creating standalone runtime folder"
 )
 
-if(WIN32)
-    if(TARGET SDL3-shared)
-        add_custom_command(TARGET standalone POST_BUILD
-            COMMAND ${CMAKE_COMMAND} -E copy_if_different
-                "$<TARGET_FILE:SDL3-shared>"
-                "${STANDALONE_OUTPUT_DIR}/SDL3.dll"
-            COMMENT "Adding SDL3.dll to standalone runtime folder"
-        )
-    elseif(EXISTS "${SDL3_RUNTIME_DLL}")
-        add_custom_command(TARGET standalone POST_BUILD
-            COMMAND ${CMAKE_COMMAND} -E copy_if_different
-                "${SDL3_RUNTIME_DLL}"
-                "${STANDALONE_OUTPUT_DIR}/SDL3.dll"
-            COMMENT "Adding SDL3.dll to standalone runtime folder"
-        )
-    endif()
-elseif(APPLE)
-    if(TARGET SDL3-shared)
-        add_custom_command(TARGET standalone POST_BUILD
-            COMMAND ${CMAKE_COMMAND} -E copy_if_different
-                "$<TARGET_FILE:SDL3-shared>"
-                "${STANDALONE_OUTPUT_DIR}/libSDL3.dylib"
-            COMMENT "Adding libSDL3.dylib to standalone runtime folder"
-        )
-    elseif(EXISTS "${SDL3_RUNTIME_DYLIB}")
-        add_custom_command(TARGET standalone POST_BUILD
-            COMMAND ${CMAKE_COMMAND} -E copy_if_different
-                "${SDL3_RUNTIME_DYLIB}"
-                "${STANDALONE_OUTPUT_DIR}/libSDL3.dylib"
-            COMMENT "Adding libSDL3.dylib to standalone runtime folder"
-        )
-    endif()
-elseif(UNIX AND EXISTS "${SDL3_RUNTIME_SO}")
+if(SDL3_RUNTIME_TARGET)
     add_custom_command(TARGET standalone POST_BUILD
         COMMAND ${CMAKE_COMMAND} -E copy_if_different
-            "${SDL3_RUNTIME_SO}"
-            "${STANDALONE_OUTPUT_DIR}/libSDL3.so"
-        COMMENT "Adding libSDL3.so to standalone runtime folder"
+            "$<TARGET_FILE:${SDL3_RUNTIME_TARGET}>"
+            "${STANDALONE_OUTPUT_DIR}/$<TARGET_FILE_NAME:${SDL3_RUNTIME_TARGET}>"
+        COMMENT "Adding the linked SDL3 runtime to the standalone folder"
+    )
+endif()
+
+if(MINGW_WINPTHREAD_DLL)
+    add_custom_command(TARGET standalone POST_BUILD
+        COMMAND ${CMAKE_COMMAND} -E copy_if_different
+            "${MINGW_WINPTHREAD_DLL}"
+            "${STANDALONE_OUTPUT_DIR}/libwinpthread-1.dll"
+        COMMENT "Adding the MinGW threading runtime to the standalone folder"
     )
 endif()
 
@@ -517,14 +496,11 @@ install(TARGETS VoxelEngine
 )
 install(DIRECTORY "${CMAKE_SOURCE_DIR}/assets" DESTINATION .)
 
-if(WIN32)
-    if(TARGET SDL3-shared)
-        install(FILES "$<TARGET_FILE:SDL3-shared>" DESTINATION .)
-    elseif(EXISTS "${SDL3_RUNTIME_DLL}")
-        install(FILES "${SDL3_RUNTIME_DLL}" DESTINATION . RENAME SDL3.dll)
-    endif()
-elseif(UNIX AND NOT APPLE AND EXISTS "${SDL3_RUNTIME_SO}")
-    install(FILES "${SDL3_RUNTIME_SO}" DESTINATION . RENAME libSDL3.so)
+if(SDL3_RUNTIME_TARGET)
+    install(FILES "$<TARGET_FILE:${SDL3_RUNTIME_TARGET}>" DESTINATION .)
+endif()
+if(MINGW_WINPTHREAD_DLL)
+    install(FILES "${MINGW_WINPTHREAD_DLL}" DESTINATION .)
 endif()
 
 set(CPACK_PACKAGE_NAME "VoxelEngine")

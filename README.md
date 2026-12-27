@@ -29,20 +29,17 @@ Update: me (the dumbass) and contributors (<3)*
 - Clang Compiler v19.0.0 <=
 - OpenGL 4.0
 - GLAD (included in repository)
-- SDL3 (both the runtime and the dev kit are handled by [CMakeLists.txt](CMakeLists.txt))
-- GLM 1.0.3
-- stb_image.h 2.30
+- SDL3 3.4.22 (handled by [CMakeLists.txt](CMakeLists.txt))
+- GLM 1.0.3 (handled by [CMakeLists.txt](CMakeLists.txt))
+- stb_image.h 2.30 (handled by [CMakeLists.txt](CMakeLists.txt))
 - Dear ImGUI 1.92.7 (handled by [CMakeLists.txt](CMakeLists.txt))
 - TinyGTLF v2.9.0 (handled by [CMakeLists.txt](CMakeLists.txt))
 
 ## Compiling from Source
 In the project's root folder:
 ```bash
-mkdir build
 cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Debug
-cmake --build build -j
-cd build
-./VoxelEngine
+cmake --build build --parallel
 ```
 
 ## Downloading Pre-built Binaries
