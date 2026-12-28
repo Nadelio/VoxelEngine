@@ -38,11 +38,15 @@ public:
 
     void RenderShadows(const LightingFrame& frame,
                        const std::function<void(const glm::mat4&)>& drawGeometry);
+    // Allocate during world loading so ordinary emitter placement needs no texture growth.
+    void ReserveShadows(std::size_t count);
+    // An optional spatial filter limits mesh invalidation; registry/atlas changes remain global.
     void RenderCachedShadows(const LightingFrame& frame, ShadowGeometryVersion version,
                              DynamicShadowVersion dynamicVersion,
                              const std::function<void(const glm::mat4&)>& drawStaticGeometry,
                              const std::function<void(const glm::mat4&)>& drawDynamicGeometry,
-                             const std::function<bool(const PointLight&)>& dynamicMayAffect);
+                             const std::function<bool(const PointLight&)>& dynamicMayAffect,
+                             const std::function<bool(const PointLight&, ShadowGeometryVersion)>& staticMayHaveChanged = {});
     void Apply(const Shader& shader, const LightingFrame& frame) const;
     static void ApplyUnlit(const Shader& shader);
     void SetSkylight(GLuint pageTexture, GLuint lightTexture) {
@@ -60,7 +64,8 @@ private:
                             const DynamicShadowVersion* dynamicVersion,
                             const std::function<void(const glm::mat4&)>& drawStaticGeometry,
                             const std::function<void(const glm::mat4&)>* drawDynamicGeometry,
-                            const std::function<bool(const PointLight&)>* dynamicMayAffect);
+                            const std::function<bool(const PointLight&)>* dynamicMayAffect,
+                            const std::function<bool(const PointLight&, ShadowGeometryVersion)>* staticMayHaveChanged);
     GLuint framebuffer_ = 0;
     GLuint shadowMaps_ = 0;
     GLuint dynamicShadowMaps_ = 0;

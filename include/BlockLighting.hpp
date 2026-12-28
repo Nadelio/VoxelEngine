@@ -10,6 +10,7 @@
 
 class BlockLighting {
 public:
+    static constexpr std::size_t ShadowBudget = 16;
     struct MovingBlock {
         uint32_t blockID = 0;
         glm::mat4 model{1.0f};

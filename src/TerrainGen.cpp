@@ -257,8 +257,13 @@ void TerrainGen::PlaceStructures(Grid& grid, const BlockRegistry& registry, cons
     if (defs.empty()) return;
 
     struct StructureData {
+        struct Block {
+            glm::ivec3 position;
+            uint32_t id;
+            uint8_t layers;
+        };
         StructureFile::Header                        header;
-        std::vector<std::pair<glm::ivec3, uint32_t>> blocks;
+        std::vector<Block> blocks;
     };
     std::unordered_map<std::string, StructureData> cache;
 
@@ -267,14 +272,14 @@ void TerrainGen::PlaceStructures(Grid& grid, const BlockRegistry& registry, cons
         if (it != cache.end()) return &it->second;
 
         const std::string path = p.structuresDir + "/" + stem + ".struct";
-        Grid tempGrid;
+        Grid tempGrid(&registry);
         StructureFile::Header hdr;
         if (!StructureFile::Load(path, hdr, tempGrid)) return nullptr;
 
         StructureData sd;
         sd.header = hdr;
         tempGrid.VisitBlocks([&](const glm::ivec3& pos, uint32_t blockID) {
-            sd.blocks.emplace_back(pos, blockID);
+            sd.blocks.push_back({pos, blockID, tempGrid.GetBlockLayers(pos)});
         });
         auto [ins, ok] = cache.emplace(stem, std::move(sd));
         return ok ? &ins->second : nullptr;
@@ -365,11 +370,11 @@ void TerrainGen::PlaceStructures(Grid& grid, const BlockRegistry& registry, cons
                 const int surfaceY = SampleSurfaceY(
                     static_cast<float>(x), static_cast<float>(z), p);
 
-                for (const auto& [localPos, blockID] : sd->blocks) {
+                for (const auto& [localPos, blockID, layers] : sd->blocks) {
                     const glm::ivec3 off      = rotateY(localPos - sd->header.origin, rotation);
                     const glm::ivec3 worldPos = { x + off.x, surfaceY + off.y, z + off.z };
                     grid.AddBlock(worldPos.x, worldPos.y, worldPos.z, blockID, 0,
-                                  GeneratedLayers(registry, blockID, worldPos.x, worldPos.y, worldPos.z, p.seed));
+                                  layers);
                 }
                 ++instanceCount;
             }

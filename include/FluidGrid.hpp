@@ -12,6 +12,7 @@
 #include "AtlasTexture.hpp"
 #include "BlockRegistry.hpp"
 #include "FluidRegistry.hpp"
+#include "Grid.hpp"
 #include "Shader.hpp"
 
 class TransparentRenderQueue;
@@ -49,6 +50,18 @@ public:
 
     void Clear();
     void MarkAllDirty();
+    // Synchronize local block occlusion changes, including physics and CLI edits.
+    void SyncBlockChanges(const Grid& grid) {
+        std::vector<glm::ivec3> changes;
+        if (blockGrid_ != &grid || !grid.ChangesSince(blockRevision_, changes))
+            MarkAllDirty();
+        else
+            for (const auto& pos : changes) MarkDirtyAround(pos);
+        blockGrid_ = &grid;
+        blockRevision_ = grid.Revision();
+    }
+    // Call once per render frame to coalesce mesh rebuilds over three frames.
+    void BeginFrame() { ++meshFrame_; }
 
     // Eagerly rebuild all chunk meshes (call after bulk placement).
     void RebuildAll(const AtlasTexture& atlas,
@@ -60,12 +73,14 @@ public:
     //   hasBlockAt  - returns true if a solid block occupies that world position
     //   getBlockID  - returns the block ID; hasBlockAt distinguishes air from block ID 0
     //   setBlock    - called by interaction rules to place a block (replaces fluid)
+    // With parallel=true, hasBlockAt must support concurrent read-only calls.
     void Tick(const std::function<bool(glm::ivec3)>&          hasBlockAt,
               const std::function<uint32_t(glm::ivec3)>&      getBlockID,
               const std::function<void(glm::ivec3, uint32_t)>& setBlock,
               const BlockRegistry& blocks,
               const std::function<float(glm::ivec3)>& temperatureAt = {},
-              double temperatureTickSeconds = 0.25);
+              double temperatureTickSeconds = 0.25,
+              bool parallel = false);
 
     // Render all fluid chunks, or append their faces to a shared transparent pass.
     void Draw(Shader& shader, const AtlasTexture& atlas,
@@ -118,7 +133,7 @@ private:
     const FluidChunk* GetChunk  (glm::ivec3 chunkPos) const;
 
     void MarkDirtyAround(glm::ivec3 pos);
-    void RebuildChunkMesh(glm::ivec3 chunkPos, FluidChunk& chunk, const AtlasTexture& atlas,
+    bool RebuildChunkMesh(glm::ivec3 chunkPos, FluidChunk& chunk, const AtlasTexture& atlas,
                           const std::function<bool(glm::ivec3)>& hasBlockAt);
     bool EnsureChunkGPU  (FluidChunk& chunk);
     static bool LoadGLFunctions();
@@ -126,4 +141,7 @@ private:
     std::unordered_map<glm::ivec3, FluidChunk, IVec3Hash> chunks_;
     std::unordered_map<glm::ivec3, double, IVec3Hash> freezeCredits_;
     const FluidRegistry* registry_ = nullptr;
+    const Grid* blockGrid_ = nullptr;
+    uint64_t blockRevision_ = 0;
+    uint64_t meshFrame_ = 0;
 };

@@ -1,6 +1,7 @@
 #pragma once
 
 #include <functional>
+#include <deque>
 #include <memory>
 #include <unordered_map>
 #include <unordered_set>
@@ -51,7 +52,11 @@ public:
     // Remove all blocks and free their GPU resources.
     void Clear();
 
-    // Draw all blocks; lazily rebuilds any dirty chunk meshes before rendering.
+    // Call once per render frame, before shadow passes. Rebuilds at most four queued
+    // chunks every three frames; pending edits retain FIFO order.
+    void BeginFrame(const AtlasTexture& atlas);
+
+    // Draw blocks; standalone callers without BeginFrame retain immediate lazy rebuilding.
     void Draw(Shader& shader, const AtlasTexture& atlas,
               const glm::mat4& projection, const glm::mat4& view,
               const glm::mat4& lightSpaceMatrix, TransparentRenderQueue* transparentQueue = nullptr,
@@ -78,6 +83,12 @@ public:
     void RebuildAll(const AtlasTexture& atlas);
     std::uint64_t Revision() const { return revision_; }
     std::uint64_t AnimationShadowRevision() const { return animationShadowRevision_; }
+    struct ShadowMeshBounds {
+        glm::vec3 min{0.0f}, max{0.0f};
+    };
+    std::uint64_t ShadowMeshRevision() const { return shadowMeshRevision_; }
+    // False requires global invalidation (a world reset, full rebuild, or lost history).
+    bool ShadowMeshChangesSince(std::uint64_t revision, std::vector<ShadowMeshBounds>& bounds) const;
     bool SetBlockAnimation(glm::ivec3 pos, const std::string& state);
     bool ClearBlockAnimation(glm::ivec3 pos);
     void UpdateBlockAnimations(float seconds);
@@ -148,10 +159,14 @@ public:
     void RestGravityBlock(glm::ivec3 pos) { gravityBlocks_.erase(pos); }
 
     const std::vector<glm::ivec3>& UpdatingBlocks() const { return updatingBlocks_; }
+    // Temperature transforms use their own index rather than scanning decay/growth blocks.
+    const std::unordered_set<glm::ivec3, IVec3Hash>& TemperatureBlocks() const { return temperatureBlocks_; }
     uint64_t UpdatingBlocksGeneration() const { return updatingBlocksGeneration_; }
     void RebuildUpdatingBlocks();
     bool CheckDecayDelay(glm::ivec3 pos, uint32_t delay, bool matches);
     bool CheckGrowthInterval(glm::ivec3 pos, double simulationTime, float intervalSeconds);
+    // Includes uninitialized timers so the first eligible check can start the interval.
+    bool GrowthCheckDue(glm::ivec3 pos, double simulationTime) const;
 
 private:
     static int      FloorDiv(int a, int b);
@@ -171,7 +186,10 @@ private:
     void AddUpdatingBlock(glm::ivec3 pos, uint32_t blockID);
     void RemoveUpdatingBlock(glm::ivec3 pos);
     void RecordChange(glm::ivec3 position, bool all = false);
+    void RecordShadowMeshChange(ShadowMeshBounds bounds, bool all = false);
     void MarkAnimationDirty(glm::ivec3 pos);
+    void RebuildDirtyMeshes(const AtlasTexture& atlas);
+    void QueueDirtyChunk(glm::ivec3 coord);
 
     struct Change {
         std::uint64_t revision = 0;
@@ -185,6 +203,7 @@ private:
     const BlockRegistry* registry_ = nullptr;
     std::unordered_map<glm::ivec3, std::unique_ptr<Chunk>, IVec3Hash> chunks_;
     std::unordered_set<glm::ivec3, IVec3Hash> gravityBlocks_;
+    std::unordered_set<glm::ivec3, IVec3Hash> temperatureBlocks_;
     std::vector<glm::ivec3> updatingBlocks_;
     std::unordered_map<glm::ivec3, size_t, IVec3Hash> updatingBlockIndices_;
     std::unordered_map<glm::ivec3, uint32_t, IVec3Hash> decayChecks_;
@@ -194,4 +213,14 @@ private:
     std::uint64_t animationShadowRevision_ = 0;
     std::unordered_map<glm::ivec3, BlockAnimationPlayer, IVec3Hash> animations_;
     std::vector<Change> changes_;
+    struct ShadowMeshChange {
+        std::uint64_t revision = 0;
+        ShadowMeshBounds bounds{};
+        bool all = false;
+    };
+    std::uint64_t shadowMeshRevision_ = 0;
+    std::vector<ShadowMeshChange> shadowMeshChanges_;
+    uint64_t meshFrame_ = 0;
+    std::deque<glm::ivec3> dirtyChunks_;
+    std::unordered_set<glm::ivec3, IVec3Hash> queuedChunks_;
 };

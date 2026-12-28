@@ -14,6 +14,7 @@ PFNGLDELETEFRAMEBUFFERSPROC deleteFramebuffers = nullptr;
 PFNGLBINDFRAMEBUFFERPROC bindFramebuffer = nullptr;
 PFNGLFRAMEBUFFERTEXTURELAYERPROC framebufferTextureLayer = nullptr;
 PFNGLCHECKFRAMEBUFFERSTATUSPROC checkFramebufferStatus = nullptr;
+PFNGLBLITFRAMEBUFFERPROC blitFramebuffer = nullptr;
 PFNGLACTIVETEXTUREPROC activeTexture = nullptr;
 PFNGLTEXIMAGE3DPROC texImage3D = nullptr;
 PFNGLGENBUFFERSPROC genBuffers = nullptr;
@@ -29,6 +30,7 @@ void LoadGL() {
     bindFramebuffer = reinterpret_cast<PFNGLBINDFRAMEBUFFERPROC>(SDL_GL_GetProcAddress("glBindFramebuffer"));
     framebufferTextureLayer = reinterpret_cast<PFNGLFRAMEBUFFERTEXTURELAYERPROC>(SDL_GL_GetProcAddress("glFramebufferTextureLayer"));
     checkFramebufferStatus = reinterpret_cast<PFNGLCHECKFRAMEBUFFERSTATUSPROC>(SDL_GL_GetProcAddress("glCheckFramebufferStatus"));
+    blitFramebuffer = reinterpret_cast<PFNGLBLITFRAMEBUFFERPROC>(SDL_GL_GetProcAddress("glBlitFramebuffer"));
     activeTexture = reinterpret_cast<PFNGLACTIVETEXTUREPROC>(SDL_GL_GetProcAddress("glActiveTexture"));
     texImage3D = reinterpret_cast<PFNGLTEXIMAGE3DPROC>(SDL_GL_GetProcAddress("glTexImage3D"));
     genBuffers = reinterpret_cast<PFNGLGENBUFFERSPROC>(SDL_GL_GetProcAddress("glGenBuffers"));
@@ -37,7 +39,7 @@ void LoadGL() {
     bufferData = reinterpret_cast<PFNGLBUFFERDATAPROC>(SDL_GL_GetProcAddress("glBufferData"));
     texBuffer = reinterpret_cast<PFNGLTEXBUFFERPROC>(SDL_GL_GetProcAddress("glTexBuffer"));
     if (!genFramebuffers || !deleteFramebuffers || !bindFramebuffer ||
-        !framebufferTextureLayer || !checkFramebufferStatus || !activeTexture ||
+        !framebufferTextureLayer || !checkFramebufferStatus || !blitFramebuffer || !activeTexture ||
         !texImage3D || !genBuffers || !deleteBuffers || !bindBuffer || !bufferData || !texBuffer) {
         activeTexture = nullptr;
         throw std::runtime_error("Point-light shadow OpenGL functions unavailable.");
@@ -54,6 +56,13 @@ float ShadowRange(const PointLight& light) {
 
 float NearPlane(const PointLight& light) {
     return std::min(0.05f, ShadowRange(light) * 0.01f);
+}
+
+GLuint RemapShadowBinding(GLint binding, GLuint oldStatic, GLuint oldDynamic,
+                         GLuint currentStatic, GLuint currentDynamic) {
+    if (binding && static_cast<GLuint>(binding) == oldStatic) return currentStatic;
+    if (binding && static_cast<GLuint>(binding) == oldDynamic) return currentDynamic;
+    return static_cast<GLuint>(binding);
 }
 }
 
@@ -74,76 +83,170 @@ void LightingRenderer::EnsureResources(std::size_t count, bool dynamic) {
     glGetIntegerv(GL_MAX_ARRAY_TEXTURE_LAYERS, &maxLayers);
     if (maxLayers < 6 || count > static_cast<std::size_t>(maxLayers / 6))
         throw std::runtime_error("Point-light shadow count exceeds the OpenGL cube-map array capacity.");
+    const std::size_t limit = static_cast<std::size_t>(maxLayers / 6);
     if (!framebuffer_) genFramebuffers(1, &framebuffer_);
     activeTexture(GL_TEXTURE2);
     GLint maxSize = 0;
     glGetIntegerv(GL_MAX_CUBE_MAP_TEXTURE_SIZE, &maxSize);
     shadowMapSize_ = std::min(shadowMapSize_, maxSize);
     if (shadowMapSize_ <= 0) throw std::runtime_error("OpenGL reports an invalid cube-map size.");
-    const auto allocate = [&](GLuint& texture, std::size_t& capacity) {
+    const auto allocate = [&](GLuint& texture, std::size_t& capacity, const std::vector<bool>& ready) {
         if (count <= capacity) return;
-        if (!texture) glGenTextures(1, &texture);
-        glBindTexture(GL_TEXTURE_CUBE_MAP_ARRAY, texture);
+        const std::size_t nextCapacity = std::min(limit, std::max(count, std::max<std::size_t>(1, capacity * 2)));
+        struct Allocation {
+            GLuint texture = 0;
+            GLuint framebuffers[2]{};
+            ~Allocation() {
+                if (texture) glDeleteTextures(1, &texture);
+                deleteFramebuffers(2, framebuffers);
+            }
+        } next;
+        glGenTextures(1, &next.texture);
+        glBindTexture(GL_TEXTURE_CUBE_MAP_ARRAY, next.texture);
         texImage3D(GL_TEXTURE_CUBE_MAP_ARRAY, 0, GL_DEPTH_COMPONENT24,
-            shadowMapSize_, shadowMapSize_, static_cast<GLsizei>(count * 6),
+            shadowMapSize_, shadowMapSize_, static_cast<GLsizei>(nextCapacity * 6),
             0, GL_DEPTH_COMPONENT, GL_FLOAT, nullptr);
         if (glGetError() != GL_NO_ERROR) {
-            capacity = 0;
             throw std::runtime_error("Failed to allocate point-light shadow cube-map array.");
         }
-        capacity = count;
         glTexParameteri(GL_TEXTURE_CUBE_MAP_ARRAY, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
         glTexParameteri(GL_TEXTURE_CUBE_MAP_ARRAY, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
         glTexParameteri(GL_TEXTURE_CUBE_MAP_ARRAY, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
         glTexParameteri(GL_TEXTURE_CUBE_MAP_ARRAY, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
         glTexParameteri(GL_TEXTURE_CUBE_MAP_ARRAY, GL_TEXTURE_WRAP_R, GL_CLAMP_TO_EDGE);
+        if (texture) {
+            genFramebuffers(2, next.framebuffers);
+            bindFramebuffer(GL_READ_FRAMEBUFFER, next.framebuffers[0]);
+            bindFramebuffer(GL_DRAW_FRAMEBUFFER, next.framebuffers[1]);
+            glReadBuffer(GL_NONE);
+            glDrawBuffer(GL_NONE);
+            for (std::size_t slot = 0; slot < capacity && slot < ready.size(); ++slot) {
+                if (!ready[slot]) continue;
+                for (int face = 0; face < 6; ++face) {
+                    const GLint layer = static_cast<GLint>(slot * 6 + face);
+                    framebufferTextureLayer(GL_READ_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, texture, 0, layer);
+                    framebufferTextureLayer(GL_DRAW_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, next.texture, 0, layer);
+                    if (checkFramebufferStatus(GL_READ_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE ||
+                        checkFramebufferStatus(GL_DRAW_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE)
+                        throw std::runtime_error("Point-light shadow copy framebuffer incomplete.");
+                    blitFramebuffer(0, 0, shadowMapSize_, shadowMapSize_, 0, 0, shadowMapSize_, shadowMapSize_,
+                                    GL_DEPTH_BUFFER_BIT, GL_NEAREST);
+                }
+            }
+            if (glGetError() != GL_NO_ERROR)
+                throw std::runtime_error("Failed to preserve cached point-light shadow depths.");
+            glDeleteTextures(1, &texture);
+        }
+        texture = next.texture;
+        next.texture = 0;
+        capacity = nextCapacity;
     };
     if (count > shadowCapacity_) {
-        allocate(shadowMaps_, shadowCapacity_);
-        std::fill(staticShadowReady_.begin(), staticShadowReady_.end(), false);
+        allocate(shadowMaps_, shadowCapacity_, staticShadowReady_);
     }
     if (dynamic && count > dynamicShadowCapacity_) {
-        allocate(dynamicShadowMaps_, dynamicShadowCapacity_);
-        std::fill(dynamicShadowReady_.begin(), dynamicShadowReady_.end(), false);
+        allocate(dynamicShadowMaps_, dynamicShadowCapacity_, dynamicShadowReady_);
     }
+}
+
+void LightingRenderer::ReserveShadows(std::size_t count) {
+    LoadGL();
+    GLint unit = 0, binding = 0, dynamicBinding = 0, read = 0, draw = 0;
+    glGetIntegerv(GL_ACTIVE_TEXTURE, &unit);
+    activeTexture(GL_TEXTURE2);
+    glGetIntegerv(GL_TEXTURE_BINDING_CUBE_MAP_ARRAY, &binding);
+    activeTexture(GL_TEXTURE4);
+    glGetIntegerv(GL_TEXTURE_BINDING_CUBE_MAP_ARRAY, &dynamicBinding);
+    glGetIntegerv(GL_READ_FRAMEBUFFER_BINDING, &read);
+    glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &draw);
+    struct Restore {
+        GLint unit, binding, dynamicBinding, read, draw;
+        GLboolean scissor;
+        GLuint oldStatic, oldDynamic;
+        const GLuint *currentStatic, *currentDynamic;
+        ~Restore() {
+            bindFramebuffer(GL_READ_FRAMEBUFFER, read);
+            bindFramebuffer(GL_DRAW_FRAMEBUFFER, draw);
+            activeTexture(GL_TEXTURE4);
+            glBindTexture(GL_TEXTURE_CUBE_MAP_ARRAY,
+                RemapShadowBinding(dynamicBinding, oldStatic, oldDynamic, *currentStatic, *currentDynamic));
+            activeTexture(GL_TEXTURE2);
+            glBindTexture(GL_TEXTURE_CUBE_MAP_ARRAY,
+                RemapShadowBinding(binding, oldStatic, oldDynamic, *currentStatic, *currentDynamic));
+            activeTexture(unit);
+            if (scissor) glEnable(GL_SCISSOR_TEST); else glDisable(GL_SCISSOR_TEST);
+        }
+    } restore{unit, binding, dynamicBinding, read, draw, glIsEnabled(GL_SCISSOR_TEST),
+              shadowMaps_, dynamicShadowMaps_, &shadowMaps_, &dynamicShadowMaps_};
+    glDisable(GL_SCISSOR_TEST);
+    EnsureResources(count, true);
 }
 
 void LightingRenderer::RenderShadows(const LightingFrame& frame,
     const std::function<void(const glm::mat4&)>& drawGeometry) {
-    RenderShadowPasses(frame, nullptr, nullptr, drawGeometry, nullptr, nullptr);
+    RenderShadowPasses(frame, nullptr, nullptr, drawGeometry, nullptr, nullptr, nullptr);
 }
 
 void LightingRenderer::RenderCachedShadows(const LightingFrame& frame, ShadowGeometryVersion version,
     DynamicShadowVersion dynamicVersion,
     const std::function<void(const glm::mat4&)>& drawStaticGeometry,
     const std::function<void(const glm::mat4&)>& drawDynamicGeometry,
-    const std::function<bool(const PointLight&)>& dynamicMayAffect) {
+    const std::function<bool(const PointLight&)>& dynamicMayAffect,
+    const std::function<bool(const PointLight&, ShadowGeometryVersion)>& staticMayHaveChanged) {
     RenderShadowPasses(frame, &version, &dynamicVersion, drawStaticGeometry, &drawDynamicGeometry,
-                       &dynamicMayAffect);
+                       &dynamicMayAffect, staticMayHaveChanged ? &staticMayHaveChanged : nullptr);
 }
 
 void LightingRenderer::RenderShadowPasses(const LightingFrame& frame, const ShadowGeometryVersion* version,
     const DynamicShadowVersion* dynamicVersion,
     const std::function<void(const glm::mat4&)>& drawStaticGeometry,
     const std::function<void(const glm::mat4&)>* drawDynamicGeometry,
-    const std::function<bool(const PointLight&)>* dynamicMayAffect) {
+    const std::function<bool(const PointLight&)>* dynamicMayAffect,
+    const std::function<bool(const PointLight&, ShadowGeometryVersion)>* staticMayHaveChanged) {
     LoadGL();
     dynamicShadows_ = drawDynamicGeometry != nullptr;
     shadowReady_.assign(frame.points.size(), false);
     shadowSlots_.assign(frame.points.size(), -1);
     std::size_t shadowCount = 0;
     for (std::size_t i = 0; i < frame.points.size(); ++i)
-        if (frame.points[i].light.castsShadows)
-            shadowSlots_[i] = static_cast<int>(shadowCount++);
-    renderedLights_.resize(shadowCount);
-    staticShadowReady_.resize(shadowCount, false);
-    dynamicShadowReady_.resize(shadowCount, false);
+        if (frame.points[i].light.castsShadows) ++shadowCount;
+    // Keep existing light IDs in their layers when distance ordering changes.
+    const std::size_t slotCount = std::max(shadowCount, renderedLights_.size());
+    std::vector<bool> used(slotCount, false);
+    for (std::size_t i = 0; i < frame.points.size(); ++i) {
+        if (!frame.points[i].light.castsShadows) continue;
+        for (std::size_t slot = 0; slot < renderedLights_.size(); ++slot) {
+            if (!used[slot] && renderedLights_[slot].id == frame.points[i].id) {
+                shadowSlots_[i] = static_cast<int>(slot);
+                used[slot] = true;
+                break;
+            }
+        }
+    }
+    std::size_t freeSlot = 0;
+    for (std::size_t i = 0; i < frame.points.size(); ++i) {
+        if (!frame.points[i].light.castsShadows || shadowSlots_[i] >= 0) continue;
+        while (used[freeSlot]) ++freeSlot;
+        shadowSlots_[i] = static_cast<int>(freeSlot);
+        used[freeSlot] = true;
+    }
+    renderedLights_.resize(slotCount);
+    staticShadowReady_.resize(slotCount, false);
+    dynamicShadowReady_.resize(slotCount, false);
     const bool staticChanged = !version || !staticVersionValid_ || !(*version == staticVersion_);
-    if (staticChanged)
-        std::fill(staticShadowReady_.begin(), staticShadowReady_.end(), false);
-    if (staticChanged || !dynamicVersion || !dynamicVersionValid_ || !(*dynamicVersion == dynamicVersion_))
+    if (staticChanged) {
+        const bool all = !version || !staticVersionValid_ || !staticMayHaveChanged ||
+            version->registry != staticVersion_.registry || version->atlas != staticVersion_.atlas;
+        for (std::size_t slot = 0; slot < staticShadowReady_.size(); ++slot)
+            if (staticShadowReady_[slot] &&
+                (all || (*staticMayHaveChanged)(renderedLights_[slot].light, staticVersion_)))
+                staticShadowReady_[slot] = false;
+    }
+    const bool dynamicMaterialsChanged = version && staticVersionValid_ &&
+        (version->registry != staticVersion_.registry || version->atlas != staticVersion_.atlas);
+    if (dynamicMaterialsChanged || !dynamicVersion || !dynamicVersionValid_ || !(*dynamicVersion == dynamicVersion_))
         std::fill(dynamicShadowReady_.begin(), dynamicShadowReady_.end(), false);
-    GLint viewport[4], drawFbo = 0, readFbo = 0, textureUnit = 0, cubeBinding = 0;
+    GLint viewport[4], drawFbo = 0, readFbo = 0, textureUnit = 0, cubeBinding = 0, dynamicCubeBinding = 0;
     GLint depthFunc = 0;
     GLboolean depthMask = GL_FALSE;
     GLdouble clearDepth = 0;
@@ -158,19 +261,27 @@ void LightingRenderer::RenderShadowPasses(const LightingFrame& frame, const Shad
     glGetIntegerv(GL_ACTIVE_TEXTURE, &textureUnit);
     activeTexture(GL_TEXTURE2);
     glGetIntegerv(GL_TEXTURE_BINDING_CUBE_MAP_ARRAY, &cubeBinding);
+    activeTexture(GL_TEXTURE4);
+    glGetIntegerv(GL_TEXTURE_BINDING_CUBE_MAP_ARRAY, &dynamicCubeBinding);
     // Restore even if resource creation or caller geometry submission throws.
     struct Restore {
         GLint* viewport;
-        GLint drawFbo, readFbo, textureUnit, cubeBinding;
+        GLint drawFbo, readFbo, textureUnit, cubeBinding, dynamicCubeBinding;
         GLint depthFunc;
         GLboolean depthMask, depthTest, scissorTest;
         GLdouble clearDepth;
+        GLuint oldStatic, oldDynamic;
+        const GLuint *currentStatic, *currentDynamic;
         ~Restore() {
             bindFramebuffer(GL_DRAW_FRAMEBUFFER, drawFbo);
             bindFramebuffer(GL_READ_FRAMEBUFFER, readFbo);
             glViewport(viewport[0], viewport[1], viewport[2], viewport[3]);
+            activeTexture(GL_TEXTURE4);
+            glBindTexture(GL_TEXTURE_CUBE_MAP_ARRAY,
+                RemapShadowBinding(dynamicCubeBinding, oldStatic, oldDynamic, *currentStatic, *currentDynamic));
             activeTexture(GL_TEXTURE2);
-            glBindTexture(GL_TEXTURE_CUBE_MAP_ARRAY, cubeBinding);
+            glBindTexture(GL_TEXTURE_CUBE_MAP_ARRAY,
+                RemapShadowBinding(cubeBinding, oldStatic, oldDynamic, *currentStatic, *currentDynamic));
             activeTexture(textureUnit);
             glDepthFunc(depthFunc);
             glDepthMask(depthMask);
@@ -178,8 +289,9 @@ void LightingRenderer::RenderShadowPasses(const LightingFrame& frame, const Shad
             if (depthTest) glEnable(GL_DEPTH_TEST); else glDisable(GL_DEPTH_TEST);
             if (scissorTest) glEnable(GL_SCISSOR_TEST); else glDisable(GL_SCISSOR_TEST);
         }
-    } restore{viewport, drawFbo, readFbo, textureUnit, cubeBinding,
-        depthFunc, depthMask, depthTest, scissorTest, clearDepth};
+    } restore{viewport, drawFbo, readFbo, textureUnit, cubeBinding, dynamicCubeBinding,
+        depthFunc, depthMask, depthTest, scissorTest, clearDepth,
+        shadowMaps_, dynamicShadowMaps_, &shadowMaps_, &dynamicShadowMaps_};
     glEnable(GL_DEPTH_TEST);
     glDisable(GL_SCISSOR_TEST);
     glDepthMask(GL_TRUE);
@@ -188,7 +300,7 @@ void LightingRenderer::RenderShadowPasses(const LightingFrame& frame, const Shad
 
     const glm::vec3 directions[6] = {{1,0,0}, {-1,0,0}, {0,1,0}, {0,-1,0}, {0,0,1}, {0,0,-1}};
     const glm::vec3 ups[6] = {{0,-1,0}, {0,-1,0}, {0,0,1}, {0,0,-1}, {0,-1,0}, {0,-1,0}};
-    if (shadowCount > 0) EnsureResources(shadowCount, dynamicShadows_);
+    if (shadowCount > 0) EnsureResources(slotCount, dynamicShadows_);
     for (std::size_t i = 0; i < frame.points.size(); ++i) {
         const PointLight& light = frame.points[i].light;
         if (!light.castsShadows) continue;

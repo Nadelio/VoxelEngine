@@ -8,7 +8,6 @@
 
 namespace {
 constexpr LightId kEmitterIdBit = LightId{1} << 63;
-constexpr std::size_t kEmitterShadowBudget = 16;
 constexpr double kTau = 6.2831853071795864769;
 
 glm::mat4 PlacedModel(const glm::ivec3& pos, uint8_t rotation, BlockModel model) {
@@ -161,7 +160,7 @@ LightingFrame BlockLighting::BuildFrame(const LightingScene& manual, const glm::
     for (std::size_t i = 0; i < generated.points.size(); ++i) {
         LightEntry& entry = generated.points[i];
         entry.id |= kEmitterIdBit;
-        entry.light.castsShadows = i < kEmitterShadowBudget;
+        entry.light.castsShadows = i < ShadowBudget;
         result.points.push_back(entry);
     }
     return result;

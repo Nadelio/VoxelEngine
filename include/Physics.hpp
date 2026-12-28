@@ -88,8 +88,9 @@ public:
     void SetConstants(const PhysicsConstants& constants) { constants_ = constants; }
     const PhysicsConstants& GetConstants() const { return constants_; }
 
+    // Checks at most 64 gravity candidates per call; remaining candidates stay active.
     void StepBlockGravity(float deltaSeconds);
-    // Applies data-driven block decay and growth rules.
+    // Applies data-driven decay/growth rules with at most 64 checks per frame.
     void StepBlockUpdates(float deltaSeconds,
                           const std::function<std::string(glm::ivec3)>& biomeAt = {});
 

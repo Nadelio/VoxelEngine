@@ -192,7 +192,8 @@ void WorldSession::StepTemperatureTransforms(double dt, AppContext& ctx) {
 	};
 
 	std::unordered_map<glm::ivec3, double, IVec3Hash> nextThawCredits;
-	const std::vector<glm::ivec3> updatingBlocks = ctx.grid->UpdatingBlocks();
+	const auto& temperatureBlocks = ctx.grid->TemperatureBlocks();
+	const std::vector<glm::ivec3> updatingBlocks(temperatureBlocks.begin(), temperatureBlocks.end());
 	for(const glm::ivec3& pos : updatingBlocks) {
 		const uint32_t blockID = ctx.grid->GetBlockID(pos);
 		const BlockData* block = ctx.blockRegistry->Get(blockID);
@@ -226,11 +227,24 @@ void WorldSession::StepTemperatureTransforms(double dt, AppContext& ctx) {
 		if(ctx.grid->RemoveBlock(pos)) {
 			ctx.fluidGrid->SetFluid(pos.x, pos.y, pos.z, fluidID,
 			                        static_cast<uint8_t>(replacement->sourceLevel), true);
-			ctx.fluidGrid->MarkAllDirty();
 		}
 		iceThawCredits_.erase(pos);
 	}
 	iceThawCredits_ = std::move(nextThawCredits);
+}
+
+void WorldSession::UpdateSkylight(AppContext& ctx) {
+	std::vector<glm::ivec3> targets;
+	const auto addTarget = [&](glm::vec3 pos) {
+		targets.push_back(Skylight::ChunkCoord(glm::ivec3(glm::floor(pos + 0.5f))));
+	};
+	addTarget(ctx.player->position);
+	for(const Grid::FloatBlock& block : fallingVisual_) addTarget(block.pos);
+	if(ctx.fluidGrid)
+		ctx.fluidGrid->VisitFluidChunks([&](glm::ivec3 coord) { targets.push_back(coord); });
+	if(skylight_.Update(*ctx.grid, *ctx.blockAtlas, targets))
+		skylight_.Upload();
+	lightingRenderer_.SetSkylight(skylight_.PageTexture(), skylight_.LightTexture());
 }
 
 void WorldSession::Enter(AppContext& ctx, const WorldFile::Header& header, const std::string& savePath,
@@ -355,6 +369,12 @@ void WorldSession::Enter(AppContext& ctx, const WorldFile::Header& header, const
 
 	isFlying       = false;
 	lastSpaceTapMs = 0;
+
+	// Prepare the initial light volume before gameplay starts, not on its first frame.
+	UpdateSkylight(ctx);
+	const auto& blocks = ctx.blockRegistry->Blocks();
+	if(std::any_of(blocks.begin(), blocks.end(), [](const auto& entry) { return entry.second.emitsLight.has_value(); }))
+		lightingRenderer_.ReserveShadows(BlockLighting::ShadowBudget);
 
 	if(captureMouse && !SDL_SetWindowRelativeMouseMode(ctx.window, true)) {
 		std::fprintf(stderr, "Warning: could not enable relative mouse mode: %s\n", SDL_GetError());
@@ -540,7 +560,6 @@ void WorldSession::ProcessEvent(const SDL_Event& event, AppContext& ctx) {
 			if(event.button.button == SDL_BUTTON_LEFT) {
 				if(hit.hit) {
 					ctx.grid->RemoveBlock(hit.blockPos);
-					if (ctx.fluidGrid) ctx.fluidGrid->MarkAllDirty();
 					handModel_.TriggerSwing();
 				}
 			} else if(event.button.button == SDL_BUTTON_MIDDLE) {
@@ -569,7 +588,6 @@ void WorldSession::ProcessEvent(const SDL_Event& event, AppContext& ctx) {
 							} else {
 								if(ctx.grid->HasBlockAt(placePos) &&
 								   ctx.grid->IncrementBlockLayers(placePos, selectedBlockID)) {
-									if (ctx.fluidGrid) ctx.fluidGrid->MarkAllDirty();
 									handModel_.TriggerSwing();
 									return;
 								}
@@ -595,7 +613,6 @@ void WorldSession::ProcessEvent(const SDL_Event& event, AppContext& ctx) {
 								if(selectedBlock)
 									layers = selectedBlock->layers.RandomPlacedLayers();
 								ctx.grid->AddBlock(placePos.x, placePos.y, placePos.z, selectedBlockID, rotation, layers);
-								if (ctx.fluidGrid) ctx.fluidGrid->MarkAllDirty();
 							}
 							handModel_.TriggerSwing();
 							}
@@ -617,7 +634,15 @@ void WorldSession::ProcessEvent(const SDL_Event& event, AppContext& ctx) {
 	}
 }
 
-bool WorldSession::Frame(double dt, int displayedFps, int winW, int winH, AppContext& ctx) {
+bool WorldSession::Frame(double dt, int displayedFps, int winW, int winH, AppContext& ctx, FrameTimings* timings) {
+	Uint64 phaseStart = timings ? SDL_GetPerformanceCounter() : 0;
+	const double timingScale = timings ? 1000.0 / SDL_GetPerformanceFrequency() : 0.0;
+	const auto record = [&](double FrameTimings::*field) {
+		if(!timings) return;
+		const Uint64 now = SDL_GetPerformanceCounter();
+		timings->*field = (now - phaseStart) * timingScale;
+		phaseStart = now;
+	};
 	if(ctx.gameState == GameState::PLAYING && !debugCli_.isOpen) {
 		ctx.camera->UpdateFromMouseDelta(mouseDeltaX, mouseDeltaY);
 	}
@@ -729,7 +754,6 @@ bool WorldSession::Frame(double dt, int displayedFps, int winW, int winH, AppCon
 						                       block ? block->layers.RandomPlacedLayers() : 0))
 							std::fprintf(stderr, "Failed to place interaction block at (%d, %d, %d).\n", pos.x, pos.y, pos.z);
 						ctx.fluidGrid->RemoveFluid(pos.x, pos.y, pos.z);
-						ctx.fluidGrid->MarkAllDirty();
 					},
 					*ctx.blockRegistry,
 					[&](glm::ivec3 pos) {
@@ -740,7 +764,7 @@ bool WorldSession::Frame(double dt, int displayedFps, int winW, int winH, AppCon
 						return TerrainGen::SampleTemperature(
 							static_cast<float>(pos.x), static_cast<float>(pos.z), params);
 					},
-					kFluidTickInterval
+					kFluidTickInterval, true
 				);
 			}
 		}
@@ -832,7 +856,16 @@ bool WorldSession::Frame(double dt, int displayedFps, int winW, int winH, AppCon
 	}
 
 	const glm::mat4 lightSpaceMatrix = BuildLightSpaceMatrix(ctx);
+	record(&FrameTimings::simulation);
+	ctx.grid->BeginFrame(*ctx.blockAtlas);
+	record(&FrameTimings::meshes);
+	if (ctx.fluidGrid) {
+		ctx.fluidGrid->SyncBlockChanges(*ctx.grid);
+		ctx.fluidGrid->BeginFrame();
+	}
+	record(&FrameTimings::fluids);
 	RenderShadowPass(ctx, lightSpaceMatrix, winW, winH);
+	record(&FrameTimings::sunShadows);
 	if(followingLight_ != 0) {
 		PointLight light = lighting.Get(followingLight_);
 		light.position = ctx.player->position;
@@ -848,38 +881,47 @@ bool WorldSession::Frame(double dt, int displayedFps, int winW, int winH, AppCon
 		heldLight = BlockLighting::MovingBlock{block->blockID, handModel_.HeldLightWorldModel(ctx.camera->View())};
 	blockLighting_.Update(*ctx.grid, *ctx.blockRegistry, movingLights, heldLight, dt);
 	const LightingFrame lightFrame = blockLighting_.BuildFrame(lighting, viewPosition);
-	std::vector<glm::ivec3> skyTargets;
-	const auto addSkyTarget = [&](glm::vec3 pos) {
-		const glm::ivec3 center = Skylight::ChunkCoord(glm::ivec3(glm::floor(pos + 0.5f)));
-		skyTargets.push_back(center);
-	};
-	addSkyTarget(ctx.player->position);
-	for (const Grid::FloatBlock& block : fallingVisual_) addSkyTarget(block.pos);
-	if (ctx.fluidGrid)
-		ctx.fluidGrid->VisitFluidChunks([&](glm::ivec3 coord) { skyTargets.push_back(coord); });
-	if (skylight_.Update(*ctx.grid, *ctx.blockAtlas, skyTargets)) {
-		skylight_.Upload();
-	}
-	lightingRenderer_.SetSkylight(skylight_.PageTexture(), skylight_.LightTexture());
+	record(&FrameTimings::lights);
+	UpdateSkylight(ctx);
+	record(&FrameTimings::skylight);
 	if(!lightFrame.points.empty()) {
 		bool needsShadows = false;
 		for(const LightEntry& entry : lightFrame.points)
 			needsShadows |= entry.light.castsShadows;
 		if(needsShadows && (shadowShader_.Program() == 0 || shadowSkinShader_.Program() == 0))
 			throw std::runtime_error("Movable-light shadows require loaded shadow shaders.");
+		std::vector<Grid::ShadowMeshBounds> shadowChanges;
+		std::optional<bool> shadowHistoryAvailable;
 		lightingRenderer_.RenderCachedShadows(lightFrame,
-			{ctx.grid->Revision(), ctx.blockRegistry->Revision(), ctx.blockAtlas->Revision(),
-			 ctx.grid->AnimationShadowRevision()},
+			{ctx.grid->ShadowMeshRevision(), ctx.blockRegistry->Revision(), ctx.blockAtlas->Revision()},
 			{playerModel_.ShadowRevision(), fallingShadowRevision_, ctx.gameState == GameState::PLAYING},
 			[&](const glm::mat4& matrix) { DrawStaticShadowGeometry(ctx, matrix); },
 			[&](const glm::mat4& matrix) { DrawDynamicShadowGeometry(ctx, matrix); },
 			[&](const PointLight& light) {
-				return !fallingVisual_.empty() ||
-				       (ctx.gameState == GameState::PLAYING &&
+				const float range = light.shadowRange > 0.0f ? light.shadowRange : light.range;
+				for(const Grid::FloatBlock& block : fallingVisual_) {
+					const glm::vec3 nearest = glm::clamp(light.position,
+						block.pos - glm::vec3(0.5f), block.pos + glm::vec3(0.5f));
+					if(glm::length2(nearest - light.position) <= range * range) return true;
+				}
+				return (ctx.gameState == GameState::PLAYING &&
 				        playerModel_.ShadowMayIntersect(light.position,
-				            light.shadowRange > 0.0f ? light.shadowRange : light.range));
+				            range));
+			},
+			[&](const PointLight& light, ShadowGeometryVersion previous) {
+				if(!shadowHistoryAvailable)
+					shadowHistoryAvailable = ctx.grid->ShadowMeshChangesSince(previous.grid, shadowChanges);
+				if(!*shadowHistoryAvailable) return true;
+				const float range = light.shadowRange > 0.0f ? light.shadowRange : light.range;
+				for(const Grid::ShadowMeshBounds& bounds : shadowChanges) {
+					const glm::vec3 nearest = glm::clamp(light.position,
+						bounds.min - glm::vec3(1.0f), bounds.max + glm::vec3(1.0f));
+					if(glm::length2(nearest - light.position) <= range * range) return true;
+				}
+				return false;
 			});
 	}
+	record(&FrameTimings::pointShadows);
 	wglActiveTexture(GL_TEXTURE1);
 	glBindTexture(GL_TEXTURE_2D, shadowDepthTexture_);
 	wglActiveTexture(GL_TEXTURE0);
@@ -941,6 +983,7 @@ bool WorldSession::Frame(double dt, int displayedFps, int winW, int winH, AppCon
 	glClear(GL_DEPTH_BUFFER_BIT);
 
 	// ImGui overlay
+	record(&FrameTimings::draw);
 	ctx.debugOverlay->NewFrame();
 
 	bool returnedToMenu = false;

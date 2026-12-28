@@ -5,6 +5,7 @@
 #include <limits>
 #include <stdexcept>
 #include <unordered_map>
+#include <utility>
 
 #include "AtlasTexture.hpp"
 #include "Grid.hpp"
@@ -26,10 +27,30 @@ std::size_t LocalIndex(glm::ivec3 local) {
     return static_cast<std::size_t>(local.x + kSize * (local.z + kSize * local.y));
 }
 
+std::pair<glm::ivec3, glm::ivec3> ModelChunkBounds(glm::ivec3 pos, const BlockData& block) {
+    glm::dvec3 minPos(pos), maxPos(pos);
+    for (const auto& vertex : block.customModelVertices) {
+        const glm::dvec3 point = glm::dvec3(pos) + glm::dvec3(vertex.position);
+        if (!std::isfinite(point.x) || !std::isfinite(point.y) || !std::isfinite(point.z))
+            throw std::runtime_error("Custom block model has invalid skylight bounds.");
+        minPos = glm::min(minPos, point);
+        maxPos = glm::max(maxPos, point);
+    }
+    minPos = glm::floor(minPos + 0.5);
+    maxPos = glm::floor(maxPos + 0.5);
+    const double lowest = (std::numeric_limits<int>::min)();
+    const double highest = (std::numeric_limits<int>::max)();
+    if (minPos.x < lowest || minPos.y < lowest || minPos.z < lowest ||
+        maxPos.x > highest || maxPos.y > highest || maxPos.z > highest)
+        throw std::runtime_error("Custom block model exceeds the skylight coordinate range.");
+    return {Skylight::ChunkCoord(glm::ivec3(minPos)), Skylight::ChunkCoord(glm::ivec3(maxPos))};
+}
+
 PFNGLGENBUFFERSPROC genBuffers = nullptr;
 PFNGLDELETEBUFFERSPROC deleteBuffers = nullptr;
 PFNGLBINDBUFFERPROC bindBuffer = nullptr;
 PFNGLBUFFERDATAPROC bufferData = nullptr;
+PFNGLBUFFERSUBDATAPROC bufferSubData = nullptr;
 PFNGLTEXBUFFERPROC texBuffer = nullptr;
 
 void LoadGL() {
@@ -38,13 +59,15 @@ void LoadGL() {
     auto del = reinterpret_cast<PFNGLDELETEBUFFERSPROC>(SDL_GL_GetProcAddress("glDeleteBuffers"));
     auto bind = reinterpret_cast<PFNGLBINDBUFFERPROC>(SDL_GL_GetProcAddress("glBindBuffer"));
     auto data = reinterpret_cast<PFNGLBUFFERDATAPROC>(SDL_GL_GetProcAddress("glBufferData"));
+    auto subData = reinterpret_cast<PFNGLBUFFERSUBDATAPROC>(SDL_GL_GetProcAddress("glBufferSubData"));
     auto tex = reinterpret_cast<PFNGLTEXBUFFERPROC>(SDL_GL_GetProcAddress("glTexBuffer"));
-    if (!gen || !del || !bind || !data || !tex)
+    if (!gen || !del || !bind || !data || !subData || !tex)
         throw std::runtime_error("Skylight OpenGL buffer functions unavailable.");
     genBuffers = gen;
     deleteBuffers = del;
     bindBuffer = bind;
     bufferData = data;
+    bufferSubData = subData;
     texBuffer = tex;
 }
 }
@@ -88,6 +111,112 @@ std::uint32_t Skylight::Neighbor(const std::vector<Page>& pages, std::uint32_t i
     return static_cast<std::uint32_t>(nextPage * kPageVolume + nextLocal);
 }
 
+void Skylight::AddPages(std::vector<Page>& pages,
+                       std::unordered_map<glm::ivec3, std::uint32_t, Hash>& indices, glm::ivec3 center) {
+    constexpr int minPage = (std::numeric_limits<int>::min)() / kSize;
+    constexpr int maxPage = (std::numeric_limits<int>::max)() / kSize;
+    if (center.x < minPage || center.y < minPage || center.z < minPage ||
+        center.x > maxPage || center.y > maxPage || center.z > maxPage)
+        throw std::runtime_error("Skylight target exceeds the coordinate range.");
+    for (int y = -1; y <= 1; ++y)
+        for (int z = -1; z <= 1; ++z)
+            for (int x = -1; x <= 1; ++x) {
+                const glm::ivec3 coord = center + glm::ivec3(x, y, z);
+                if (coord.x < minPage || coord.y < minPage || coord.z < minPage ||
+                    coord.x > maxPage || coord.y > maxPage || coord.z > maxPage)
+                    continue;
+                if (indices.count(coord)) continue;
+                if (pages.size() >= (std::numeric_limits<std::uint32_t>::max)() / kPageVolume)
+                    throw std::runtime_error("Skylight world exceeds the supported page count.");
+                indices.emplace(coord, static_cast<std::uint32_t>(pages.size()));
+                pages.push_back({coord, {}});
+            }
+}
+
+void Skylight::LinkPages(std::vector<Page>& pages,
+                        const std::unordered_map<glm::ivec3, std::uint32_t, Hash>& indices) {
+    for (Page& page : pages)
+        for (int d = 0; d < 6; ++d) {
+            const auto found = indices.find(page.coord + kDirections[d]);
+            page.neighbors[d] = found == indices.end() ? -1 : static_cast<int>(found->second);
+        }
+}
+
+void Skylight::Propagate(const std::vector<Page>& pages, std::vector<std::uint8_t>& light,
+                         std::vector<std::uint32_t>& queue) {
+    for (std::size_t head = 0; head < queue.size(); ++head) {
+        const std::uint32_t index = queue[head];
+        if (light[index] <= 1) continue;
+        const std::uint8_t nextLevel = light[index] - 1;
+        for (int d = 0; d < 6; ++d) {
+            const auto next = Neighbor(pages, index, d);
+            if (next != (std::numeric_limits<std::uint32_t>::max)() && light[next] < nextLevel) {
+                light[next] = nextLevel;
+                queue.push_back(next);
+            }
+        }
+    }
+}
+
+bool Skylight::TargetCovered(glm::ivec3 coord) const {
+    if (centers_.count(coord)) return true;
+    constexpr int minPage = (std::numeric_limits<int>::min)() / kSize;
+    constexpr int maxPage = (std::numeric_limits<int>::max)() / kSize;
+    if (coord.x < minPage || coord.y < minPage || coord.z < minPage ||
+        coord.x > maxPage || coord.y > maxPage || coord.z > maxPage)
+        return false;
+    for (int y = -1; y <= 1; ++y)
+        for (int z = -1; z <= 1; ++z)
+            for (int x = -1; x <= 1; ++x) {
+                const glm::ivec3 page = coord + glm::ivec3(x, y, z);
+                if (page.x < minPage || page.y < minPage || page.z < minPage ||
+                    page.x > maxPage || page.y > maxPage || page.z > maxPage)
+                    continue;
+                if (!pageIndices_.count(page)) return false;
+            }
+    return true;
+}
+
+void Skylight::ExpandTargets(const std::vector<glm::ivec3>& targetChunks) {
+    fullUpload_ = true;
+    dirtyPages_.clear();
+    const std::size_t firstPage = pages_.size();
+    for (glm::ivec3 coord : targetChunks)
+        if (!TargetCovered(coord)) AddPages(pages_, pageIndices_, coord);
+    centers_.insert(targetChunks.begin(), targetChunks.end());
+    LinkPages(pages_, pageIndices_);
+    const auto firstCell = static_cast<std::uint32_t>(firstPage * kPageVolume);
+    light_.resize(pages_.size() * kPageVolume, 0);
+    // All occupied chunks were included in the initial rebuild; added pages contain only air.
+    for (std::size_t p = firstPage; p < pages_.size(); ++p) {
+        const glm::ivec3 origin = pages_[p].coord * kSize;
+        for (int z = 0; z < kSize; ++z)
+            for (int x = 0; x < kSize; ++x) {
+                const auto top = columnTop_.find({origin.x + x, origin.z + z});
+                for (int y = 0; y < kSize; ++y)
+                    if (top == columnTop_.end() || origin.y + y > top->second)
+                        light_[p * kPageVolume + LocalIndex({x, y, z})] = 15;
+            }
+    }
+    std::vector<std::uint32_t> queue;
+    for (std::uint32_t index = firstCell; index < light_.size(); ++index) {
+        for (int d = 0; d < 6; ++d) {
+            const auto next = Neighbor(pages_, index, d);
+            if (next == (std::numeric_limits<std::uint32_t>::max)() || light_[next] == kBlocked) continue;
+            if (light_[index] == 15) {
+                if (light_[next] < 14) {
+                    queue.push_back(index);
+                    break;
+                }
+            } else if (light_[next] > 1) {
+                light_[index] = std::max(light_[index], static_cast<std::uint8_t>(light_[next] - 1));
+            }
+        }
+        if (light_[index] > 1 && light_[index] < 15) queue.push_back(index);
+    }
+    Propagate(pages_, light_, queue);
+}
+
 bool Skylight::NeedsUpdate(const Grid& grid, const AtlasTexture& atlas,
                            const std::vector<glm::ivec3>& targetChunks) const {
     const BlockRegistry* registry = grid.GetRegistry();
@@ -96,7 +225,7 @@ bool Skylight::NeedsUpdate(const Grid& grid, const AtlasTexture& atlas,
         atlasRevision_ != atlas.Revision())
         return true;
     return std::any_of(targetChunks.begin(), targetChunks.end(),
-                       [&](glm::ivec3 coord) { return centers_.count(coord) == 0; });
+                       [&](glm::ivec3 coord) { return !TargetCovered(coord); });
 }
 
 void Skylight::Rebuild(const Grid& grid, const AtlasTexture& atlas,
@@ -124,23 +253,7 @@ void Skylight::Rebuild(const Grid& grid, const AtlasTexture& atlas,
         centers.insert(ChunkCoord(pos));
         const BlockData* block = registry ? registry->Get(id) : nullptr;
         if (block && block->model == BlockModel::Custom && !block->customModelVertices.empty()) {
-            glm::dvec3 minPos(pos), maxPos(pos);
-            for (const auto& vertex : block->customModelVertices) {
-                const glm::dvec3 point = glm::dvec3(pos) + glm::dvec3(vertex.position);
-                if (!std::isfinite(point.x) || !std::isfinite(point.y) || !std::isfinite(point.z))
-                    throw std::runtime_error("Custom block model has invalid skylight bounds.");
-                minPos = glm::min(minPos, point);
-                maxPos = glm::max(maxPos, point);
-            }
-            minPos = glm::floor(minPos + 0.5);
-            maxPos = glm::floor(maxPos + 0.5);
-            const double lowest = (std::numeric_limits<int>::min)();
-            const double highest = (std::numeric_limits<int>::max)();
-            if (minPos.x < lowest || minPos.y < lowest || minPos.z < lowest ||
-                maxPos.x > highest || maxPos.y > highest || maxPos.z > highest)
-                throw std::runtime_error("Custom block model exceeds the skylight coordinate range.");
-            const glm::ivec3 first = ChunkCoord(glm::ivec3(minPos));
-            const glm::ivec3 last = ChunkCoord(glm::ivec3(maxPos));
+            const auto [first, last] = ModelChunkBounds(pos, *block);
             for (int y = first.y; y <= last.y; ++y)
                 for (int z = first.z; z <= last.z; ++z)
                     for (int x = first.x; x <= last.x; ++x)
@@ -156,32 +269,8 @@ void Skylight::Rebuild(const Grid& grid, const AtlasTexture& atlas,
     std::vector<Page> pages;
     std::unordered_map<glm::ivec3, std::uint32_t, Hash> indices;
     // Level 15 light travels at most 14 cells, so one neighboring page is sufficient.
-    for (glm::ivec3 center : centers) {
-        constexpr int minPage = (std::numeric_limits<int>::min)() / kSize;
-        constexpr int maxPage = (std::numeric_limits<int>::max)() / kSize;
-        if (center.x < minPage || center.y < minPage || center.z < minPage ||
-            center.x > maxPage || center.y > maxPage || center.z > maxPage)
-            throw std::runtime_error("Skylight target exceeds the coordinate range.");
-        for (int y = -1; y <= 1; ++y)
-            for (int z = -1; z <= 1; ++z)
-                for (int x = -1; x <= 1; ++x) {
-                    const glm::ivec3 coord = center + glm::ivec3(x, y, z);
-                    if (coord.x < minPage || coord.y < minPage || coord.z < minPage ||
-                        coord.x > maxPage || coord.y > maxPage || coord.z > maxPage)
-                        continue;
-                    if (indices.count(coord)) continue;
-                    if (pages.size() >= (std::numeric_limits<std::uint32_t>::max)() / kPageVolume)
-                        throw std::runtime_error("Skylight world exceeds the supported page count.");
-                    indices.emplace(coord, static_cast<std::uint32_t>(pages.size()));
-                    pages.push_back({coord, {}});
-                }
-    }
-    for (Page& page : pages) {
-        for (int d = 0; d < 6; ++d) {
-            const auto found = indices.find(page.coord + kDirections[d]);
-            page.neighbors[d] = found == indices.end() ? -1 : static_cast<int>(found->second);
-        }
-    }
+    for (glm::ivec3 center : centers) AddPages(pages, indices, center);
+    LinkPages(pages, indices);
 
     std::vector<std::uint8_t> light(pages.size() * kPageVolume, 0);
     for (std::size_t p = 0; p < pages.size(); ++p) {
@@ -203,27 +292,18 @@ void Skylight::Rebuild(const Grid& grid, const AtlasTexture& atlas,
 
     std::vector<std::uint32_t> queue;
     for (std::uint32_t i = 0; i < light.size(); ++i) {
-        if (light[i] != 15) continue;
+        // Seed shaded air instead of checking six neighbors for every directly lit sky cell.
+        if (light[i] != 0) continue;
         for (int d = 0; d < 6; ++d) {
             const auto next = Neighbor(pages, i, d);
-            if (next != (std::numeric_limits<std::uint32_t>::max)() && light[next] == 0) {
+            if (next != (std::numeric_limits<std::uint32_t>::max)() && light[next] == 15) {
+                light[i] = 14;
                 queue.push_back(i);
                 break;
             }
         }
     }
-    for (std::size_t head = 0; head < queue.size(); ++head) {
-        const std::uint32_t index = queue[head];
-        if (light[index] <= 1) continue;
-        const std::uint8_t nextLevel = light[index] - 1;
-        for (int d = 0; d < 6; ++d) {
-            const auto next = Neighbor(pages, index, d);
-            if (next != (std::numeric_limits<std::uint32_t>::max)() && light[next] < nextLevel) {
-                light[next] = nextLevel;
-                queue.push_back(next);
-            }
-        }
-    }
+    Propagate(pages, light, queue);
     pages_ = std::move(pages);
     light_ = std::move(light);
     pageIndices_ = std::move(indices);
@@ -234,32 +314,56 @@ void Skylight::Rebuild(const Grid& grid, const AtlasTexture& atlas,
     gridRevision_ = grid.Revision();
     registryRevision_ = registry ? registry->Revision() : 0;
     atlasRevision_ = atlas.Revision();
+    fullUpload_ = true;
+    dirtyPages_.clear();
 }
 
 bool Skylight::Update(const Grid& grid, const AtlasTexture& atlas,
                       const std::vector<glm::ivec3>& targetChunks) {
-    if (!NeedsUpdate(grid, atlas, targetChunks)) return false;
+    if (!NeedsUpdate(grid, atlas, targetChunks)) {
+        centers_.insert(targetChunks.begin(), targetChunks.end());
+        return false;
+    }
     const BlockRegistry* registry = grid.GetRegistry();
+    if (grid_ == &grid && registry_ == registry && gridRevision_ == grid.Revision() &&
+        registryRevision_ == (registry ? registry->Revision() : 0) && atlasRevision_ == atlas.Revision()) {
+        ExpandTargets(targetChunks);
+        return true;
+    }
     std::vector<glm::ivec3> changes;
     const bool full = grid_ != &grid || registry_ != registry ||
         registryRevision_ != (registry ? registry->Revision() : 0) ||
         atlasRevision_ != atlas.Revision() ||
         std::any_of(targetChunks.begin(), targetChunks.end(),
-                    [&](glm::ivec3 coord) { return centers_.count(coord) == 0; }) ||
+                    [&](glm::ivec3 coord) { return !TargetCovered(coord); }) ||
         !grid.ChangesSince(gridRevision_, changes);
     if (full) {
         Rebuild(grid, atlas, targetChunks);
         return true;
     }
+    centers_.insert(targetChunks.begin(), targetChunks.end());
 
     std::unordered_set<glm::ivec3, Hash> unique(changes.begin(), changes.end());
     for (glm::ivec3 pos : unique) {
         const glm::ivec3 coord = ChunkCoord(pos);
         const BlockData* block = grid.HasBlockAt(pos) && registry ? registry->Get(grid.GetBlockID(pos)) : nullptr;
-        if (!centers_.count(coord) || (block && block->model == BlockModel::Custom &&
-                                       !block->customModelVertices.empty())) {
+        if (!TargetCovered(coord)) {
             Rebuild(grid, atlas, targetChunks);
             return true;
+        }
+        centers_.insert(coord);
+        if (block && block->model == BlockModel::Custom && !block->customModelVertices.empty()) {
+            const auto [first, last] = ModelChunkBounds(pos, *block);
+            for (int y = first.y; y <= last.y; ++y)
+                for (int z = first.z; z <= last.z; ++z)
+                    for (int x = first.x; x <= last.x; ++x) {
+                        const glm::ivec3 modelCoord{x, y, z};
+                        if (!TargetCovered(modelCoord)) {
+                            Rebuild(grid, atlas, targetChunks);
+                            return true;
+                        }
+                        centers_.insert(modelCoord);
+                    }
         }
     }
 
@@ -334,26 +438,33 @@ bool Skylight::Update(const Grid& grid, const AtlasTexture& atlas,
         if (std::int64_t(origin.x) > maxX || std::int64_t(origin.x) + 15 < minX ||
             std::int64_t(origin.y) > maxY || std::int64_t(origin.y) + 15 < minY ||
             std::int64_t(origin.z) > maxZ || std::int64_t(origin.z) + 15 < minZ) continue;
-        for (int y = 0; y < kSize; ++y)
-            for (int z = 0; z < kSize; ++z)
-                for (int x = 0; x < kSize; ++x) {
-                    const glm::ivec3 pos = origin + glm::ivec3(x, y, z);
-                    if (pos.x < minX || pos.x > maxX || pos.y < minY || pos.y > maxY ||
-                        pos.z < minZ || pos.z > maxZ) continue;
-                    const auto index = static_cast<std::uint32_t>(p * kPageVolume + LocalIndex({x, y, z}));
+        dirtyPages_.push_back(static_cast<std::uint32_t>(p));
+        const int firstX = static_cast<int>(std::max<std::int64_t>(origin.x, minX) - origin.x);
+        const int firstY = static_cast<int>(std::max<std::int64_t>(origin.y, minY) - origin.y);
+        const int firstZ = static_cast<int>(std::max<std::int64_t>(origin.z, minZ) - origin.z);
+        const int lastX = static_cast<int>(std::min<std::int64_t>(std::int64_t(origin.x) + 15, maxX) - origin.x);
+        const int lastY = static_cast<int>(std::min<std::int64_t>(std::int64_t(origin.y) + 15, maxY) - origin.y);
+        const int lastZ = static_cast<int>(std::min<std::int64_t>(std::int64_t(origin.z) + 15, maxZ) - origin.z);
+        for (int z = firstZ; z <= lastZ; ++z)
+            for (int x = firstX; x <= lastX; ++x) {
+                const auto top = columnTop_.find({origin.x + x, origin.z + z});
+                for (int y = firstY; y <= lastY; ++y) {
+                    const auto index = static_cast<std::uint32_t>(p * kPageVolume + x + kSize * (z + kSize * y));
+                    if (light_[index] == kBlocked) continue;
+                    light_[index] = top == columnTop_.end() || origin.y + y > top->second ? 15 : 0;
+                    // Only shaded air can receive propagated light; direct sky is already maximal.
+                    if (light_[index] != 0) continue;
                     inRegion[index] = 1;
                     region.push_back(index);
-                    if (light_[index] == kBlocked) continue;
-                    const auto top = columnTop_.find({pos.x, pos.z});
-                    light_[index] = top == columnTop_.end() || pos.y > top->second ? 15 : 0;
                 }
+            }
     }
     std::vector<std::uint32_t> queue;
     for (std::uint32_t index : region) {
-        if (light_[index] == kBlocked) continue;
+        if (light_[index] != 0) continue;
         for (int d = 0; d < 6; ++d) {
             const auto next = Neighbor(pages_, index, d);
-            if (next != (std::numeric_limits<std::uint32_t>::max)() && !inRegion[next] &&
+            if (next != (std::numeric_limits<std::uint32_t>::max)() &&
                 light_[next] != kBlocked && light_[next] > 1)
                 light_[index] = std::max(light_[index], static_cast<std::uint8_t>(light_[next] - 1));
         }
@@ -386,6 +497,29 @@ std::uint8_t Skylight::Level(glm::ivec3 position) const {
 
 void Skylight::Upload() {
     LoadGL();
+    if (!fullUpload_) {
+        if (dirtyPages_.empty()) return;
+        std::sort(dirtyPages_.begin(), dirtyPages_.end());
+        dirtyPages_.erase(std::unique(dirtyPages_.begin(), dirtyPages_.end()), dirtyPages_.end());
+        GLint oldBuffer = 0;
+        glGetIntegerv(GL_TEXTURE_BUFFER_BINDING, &oldBuffer);
+        bindBuffer(GL_TEXTURE_BUFFER, lightBuffer_);
+        for (std::size_t i = 0; i < dirtyPages_.size();) {
+            const std::size_t first = dirtyPages_[i++];
+            std::size_t last = first;
+            while (i < dirtyPages_.size() && dirtyPages_[i] == last + 1)
+                last = dirtyPages_[i++];
+            const std::size_t offset = first * kPageVolume;
+            const std::size_t size = (last - first + 1) * kPageVolume;
+            bufferSubData(GL_TEXTURE_BUFFER, static_cast<GLintptr>(offset),
+                          static_cast<GLsizeiptr>(size), light_.data() + offset);
+        }
+        bindBuffer(GL_TEXTURE_BUFFER, static_cast<GLuint>(oldBuffer));
+        if (glGetError() != GL_NO_ERROR)
+            throw std::runtime_error("Failed to upload incremental skylight data.");
+        dirtyPages_.clear();
+        return;
+    }
     GLint maxTexels = 0;
     glGetIntegerv(GL_MAX_TEXTURE_BUFFER_SIZE, &maxTexels);
     std::size_t tableSize = 1;
@@ -422,4 +556,6 @@ void Skylight::Upload() {
     glBindTexture(GL_TEXTURE_BUFFER, static_cast<GLuint>(oldTexture));
     if (glGetError() != GL_NO_ERROR)
         throw std::runtime_error("Failed to upload skylight data.");
+    fullUpload_ = false;
+    dirtyPages_.clear();
 }

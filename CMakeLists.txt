@@ -314,7 +314,7 @@ option(VOXEL_BUILD_RENDERER_TESTS "Build rendering scalability tests" OFF)
 if(VOXEL_BUILD_RENDERER_TESTS)
     enable_testing()
     add_executable(RendererBlockAnimationTests
-        renderer_tests/BlockAnimationTests.cpp
+        tests/renderer_tests/BlockAnimationTests.cpp
         src/AtlasTexture.cpp
         src/BlockAnimation.cpp
         src/BlockModelLoader.cpp
@@ -324,7 +324,7 @@ if(VOXEL_BUILD_RENDERER_TESTS)
     add_test(NAME renderer_block_animation COMMAND RendererBlockAnimationTests)
     set_tests_properties(renderer_block_animation PROPERTIES WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}")
     add_executable(RendererBlockLightingTests
-        renderer_tests/BlockLightingTests.cpp
+        tests/renderer_tests/BlockLightingTests.cpp
         src/BlockAnimation.cpp
         src/AtlasTexture.cpp
         src/BlockLighting.cpp
@@ -344,7 +344,7 @@ if(VOXEL_BUILD_RENDERER_TESTS)
     add_test(NAME renderer_block_lighting COMMAND RendererBlockLightingTests)
     set_tests_properties(renderer_block_lighting PROPERTIES WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}")
     add_executable(RendererLightingScaleTests
-        renderer_tests/LightingScaleTests.cpp
+        tests/renderer_tests/LightingScaleTests.cpp
         src/Lighting.cpp
         src/LightingRenderer.cpp
         src/Shader.cpp
@@ -354,7 +354,7 @@ if(VOXEL_BUILD_RENDERER_TESTS)
     add_test(NAME renderer_lighting_scale COMMAND RendererLightingScaleTests)
     set_tests_properties(renderer_lighting_scale PROPERTIES WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}")
     add_executable(RendererTranslucentGeometryTests
-        renderer_tests/TranslucentGeometryTests.cpp
+        tests/renderer_tests/TranslucentGeometryTests.cpp
         src/AtlasTexture.cpp
         src/Chunk.cpp
         src/Lighting.cpp
@@ -367,7 +367,7 @@ if(VOXEL_BUILD_RENDERER_TESTS)
     add_test(NAME renderer_translucent_geometry COMMAND RendererTranslucentGeometryTests)
     set_tests_properties(renderer_translucent_geometry PROPERTIES WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}")
     add_executable(RendererPlayerShadowTests
-        renderer_tests/PlayerShadowBoundsTests.cpp
+        tests/renderer_tests/PlayerShadowBoundsTests.cpp
         src/AnimationHandler.cpp
         src/AtlasTexture.cpp
         src/BlockModelLoader.cpp
@@ -385,7 +385,7 @@ if(VOXEL_BUILD_RENDERER_TESTS)
     add_test(NAME renderer_player_shadows COMMAND RendererPlayerShadowTests)
     set_tests_properties(renderer_player_shadows PROPERTIES WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}")
     add_executable(RendererHeldAtlasTests
-        renderer_tests/HeldAtlasTests.cpp
+        tests/renderer_tests/HeldAtlasTests.cpp
         src/BlockAnimation.cpp
         src/AtlasTexture.cpp
         src/BlockModelLoader.cpp

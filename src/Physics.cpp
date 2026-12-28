@@ -307,18 +307,21 @@ void Physics::StepEntityFlying(Entity& entity, float deltaSeconds, const glm::ve
 void Physics::StepBlockGravity(float deltaSeconds) {
     blockGravityAccumulator_ += deltaSeconds;
 
+    constexpr size_t kMaxGravityChecksPerFrame = 64;
+    size_t remaining = kMaxGravityChecksPerFrame;
     std::vector<std::pair<glm::ivec3, uint32_t>> gravityBlocks;
-    gravityBlocks.reserve(grid_.GravityBlocks().size());
+    gravityBlocks.reserve(std::min(kMaxGravityChecksPerFrame, grid_.GravityBlocks().size()));
 
-    while (blockGravityAccumulator_ >= kBlockStepSeconds) {
+    while (blockGravityAccumulator_ >= kBlockStepSeconds && remaining > 0 &&
+           !grid_.GravityBlocks().empty()) {
         blockGravityAccumulator_ -= kBlockStepSeconds;
 
         gravityBlocks.clear();
         for (const glm::ivec3& pos : grid_.GravityBlocks()) {
-            const uint32_t blockID = grid_.GetBlockID(pos);
-            if (blockID != 0)
-                gravityBlocks.emplace_back(pos, blockID);
+            gravityBlocks.emplace_back(pos, grid_.GetBlockID(pos));
+            if (gravityBlocks.size() == remaining) break;
         }
+        remaining -= gravityBlocks.size();
 
         std::sort(gravityBlocks.begin(), gravityBlocks.end(),
                   [](const std::pair<glm::ivec3, uint32_t>& a,
@@ -331,6 +334,7 @@ void Physics::StepBlockGravity(float deltaSeconds) {
             const uint32_t blockID = block.second;
 
             if (!grid_.HasBlockAt(pos)) {
+                grid_.RestGravityBlock(pos);
                 continue;
             }
 
@@ -351,12 +355,14 @@ void Physics::StepBlockGravity(float deltaSeconds) {
                 fallingBlocks_.push_back({below, glm::vec3(pos), blockID, rotation, layers});
             }
         }
+        if (grid_.GravityBlocks().empty())
+            blockGravityAccumulator_ = std::fmod(blockGravityAccumulator_, kBlockStepSeconds);
     }
 }
 
 void Physics::StepBlockUpdates(float deltaSeconds,
                                const std::function<std::string(glm::ivec3)>& biomeAt) {
-    constexpr size_t kMaxUpdatesPerFrame = 256;
+    constexpr size_t kMaxUpdatesPerFrame = 64;
     const float elapsed = std::max(0.0f, deltaSeconds);
     blockSimulationTime_ += elapsed;
     const size_t activeCount = grid_.UpdatingBlocks().size();
@@ -479,6 +485,7 @@ void Physics::StepBlockUpdates(float deltaSeconds,
             }
         }
 
+        if (!block->growth.enabled || !grid_.GrowthCheckDue(pos, blockSimulationTime_)) continue;
         const bool eligibleBiome = block->growth.biomes.empty() ||
             (biomeAt && [&] {
                 const std::string biome = biomeAt(pos);
@@ -489,7 +496,9 @@ void Physics::StepBlockUpdates(float deltaSeconds,
             grid_.CheckGrowthInterval(pos, blockSimulationTime_, block->growth.intervalSeconds)) {
             if (block->layers.enabled && block->growth.replacementName.empty() &&
                 !block->growth.replacementID) {
+                const size_t countBeforeGrowth = grid_.UpdatingBlocks().size();
                 grid_.IncrementBlockLayers(pos, blockID);
+                if (grid_.UpdatingBlocks().size() < countBeforeGrowth) --blockUpdateCursor_;
             } else if (block->growth.replacementName == "OAK_TREE") {
                 const BlockData* log = registry_.GetByName("OAK_LOG");
                 const BlockData* leaves = registry_.GetByName("OAK_LEAVES");

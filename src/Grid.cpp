@@ -1,6 +1,7 @@
 #include "Grid.hpp"
 #include "TransparentRenderQueue.hpp"
 #include "LightingRenderer.hpp"
+#include "Frustum.hpp"
 
 #include <array>
 #include <algorithm>
@@ -227,12 +228,19 @@ void Grid::AddUpdatingBlock(glm::ivec3 pos, uint32_t blockID) {
     const BlockData* block = registry_ ? registry_->Get(blockID) : nullptr;
     if (!block || (!block->decay.enabled && !block->growth.enabled &&
                     !block->temperatureTransform.enabled)) return;
+    if (block->temperatureTransform.enabled) temperatureBlocks_.insert(pos);
+    if (!block->decay.enabled && !block->temperatureTransform.enabled &&
+        block->layers.enabled && block->growth.replacementName.empty() &&
+        !block->growth.replacementID && GetBlockLayers(pos) >= block->layers.maxLayers)
+        return;
     const auto result = updatingBlockIndices_.emplace(pos, updatingBlocks_.size());
     if (result.second) updatingBlocks_.push_back(pos);
 }
 
 void Grid::RemoveUpdatingBlock(glm::ivec3 pos) {
     decayChecks_.erase(pos);
+    growthDueTimes_.erase(pos);
+    temperatureBlocks_.erase(pos);
     const auto it = updatingBlockIndices_.find(pos);
     if (it == updatingBlockIndices_.end()) return;
     const size_t index = it->second;
@@ -264,10 +272,16 @@ bool Grid::CheckGrowthInterval(glm::ivec3 pos, double simulationTime, float inte
     return true;
 }
 
+bool Grid::GrowthCheckDue(glm::ivec3 pos, double simulationTime) const {
+    const auto it = growthDueTimes_.find(pos);
+    return it == growthDueTimes_.end() || simulationTime >= it->second;
+}
+
 void Grid::RebuildUpdatingBlocks() {
     ++updatingBlocksGeneration_;
     updatingBlocks_.clear();
     updatingBlockIndices_.clear();
+    temperatureBlocks_.clear();
     decayChecks_.clear();
     growthDueTimes_.clear();
     ForEachBlock([this](glm::ivec3 pos, uint32_t blockID) {
@@ -279,7 +293,7 @@ void Grid::SetRegistry(const BlockRegistry* registry) {
     if (!animations_.empty()) {
         animations_.clear();
         ++animationShadowRevision_;
-        for (auto& [coord, chunk] : chunks_) chunk->MarkDirty();
+        for (auto& [coord, chunk] : chunks_) QueueDirtyChunk(coord);
     }
     registry_ = registry;
     ++revision_;
@@ -288,8 +302,7 @@ void Grid::SetRegistry(const BlockRegistry* registry) {
 }
 
 void Grid::MarkAnimationDirty(glm::ivec3 pos) {
-    const auto it = chunks_.find(ChunkCoord(pos));
-    if (it != chunks_.end()) it->second->MarkDirty();
+    QueueDirtyChunk(ChunkCoord(pos));
     ++animationShadowRevision_;
 }
 
@@ -347,6 +360,24 @@ bool Grid::ChangesSince(std::uint64_t revision, std::vector<glm::ivec3>& positio
     return true;
 }
 
+void Grid::RecordShadowMeshChange(ShadowMeshBounds bounds, bool all) {
+    if (shadowMeshChanges_.empty()) shadowMeshChanges_.resize(4096);
+    ++shadowMeshRevision_;
+    shadowMeshChanges_[shadowMeshRevision_ % shadowMeshChanges_.size()] = {shadowMeshRevision_, bounds, all};
+}
+
+bool Grid::ShadowMeshChangesSince(std::uint64_t revision, std::vector<ShadowMeshBounds>& bounds) const {
+    if (revision == shadowMeshRevision_) return true;
+    if (shadowMeshChanges_.empty() || revision > shadowMeshRevision_ ||
+        shadowMeshRevision_ - revision > shadowMeshChanges_.size()) return false;
+    for (std::uint64_t current = revision + 1; current <= shadowMeshRevision_; ++current) {
+        const ShadowMeshChange& change = shadowMeshChanges_[current % shadowMeshChanges_.size()];
+        if (change.revision != current || change.all) return false;
+        bounds.push_back(change.bounds);
+    }
+    return true;
+}
+
 int Grid::FloorDiv(int a, int b) {
     return a / b - (a % b != 0 && (a ^ b) < 0);
 }
@@ -392,10 +423,7 @@ void Grid::MarkNeighborChunksDirty(glm::ivec3 /*worldPos*/, glm::ivec3 chunkCoor
     const int dirs[3][2] = {{-1, 0}, {-1, 1}, {-1, 2}};
 
     auto tryMarkDirty = [&](glm::ivec3 neighborCoord) {
-        auto it = chunks_.find(neighborCoord);
-        if (it != chunks_.end()) {
-            it->second->MarkDirty();
-        }
+        QueueDirtyChunk(neighborCoord);
     };
 
     if (localPos.x == 0)              tryMarkDirty(chunkCoord + glm::ivec3(-1, 0, 0));
@@ -431,7 +459,7 @@ bool Grid::AddBlock(int x, int y, int z, uint32_t blockID, uint8_t rotation, uin
     ++revision_;
     RecordChange(worldPos);
     AddUpdatingBlock(worldPos, blockID);
-    it->second->MarkDirty();
+    QueueDirtyChunk(cc);
     MarkNeighborChunksDirty(worldPos, cc, lp);
     if (registry_) {
         const BlockData* bd = registry_->Get(blockID);
@@ -461,6 +489,7 @@ void Grid::AddBlockBulk(int x, int y, int z, uint32_t blockID, uint8_t rotation,
             layers = bd->layers.defaultLayers;
     }
     it->second->SetBlock(lp.x, lp.y, lp.z, blockID, rotation, layers);
+    QueueDirtyChunk(cc);
     ++revision_;
     RecordChange(worldPos);
     AddUpdatingBlock(worldPos, blockID);
@@ -482,7 +511,7 @@ bool Grid::RemoveBlock(glm::ivec3 pos) {
     ++revision_;
     RecordChange(pos);
 
-    it->second->MarkDirty();
+    QueueDirtyChunk(cc);
     MarkNeighborChunksDirty(pos, cc, lp);
     gravityBlocks_.erase(pos);
     RemoveUpdatingBlock(pos);
@@ -500,18 +529,26 @@ bool Grid::RemoveBlock(glm::ivec3 pos) {
     }
 
     if (it->second->IsEmpty()) {
+        if (it->second->IndexCount() > 0) {
+            const glm::vec3 origin(cc * Chunk::kSize);
+            RecordShadowMeshChange({origin + it->second->MeshMin(), origin + it->second->MeshMax()});
+        }
         chunks_.erase(it);
     }
     return true;
 }
 
 void Grid::Clear() {
+    RecordShadowMeshChange({}, true);
     ++revision_;
     RecordChange({}, true);
     ++updatingBlocksGeneration_;
     chunks_.clear();
+    dirtyChunks_.clear();
+    queuedChunks_.clear();
     animations_.clear();
     gravityBlocks_.clear();
+    temperatureBlocks_.clear();
     updatingBlocks_.clear();
     updatingBlockIndices_.clear();
     decayChecks_.clear();
@@ -554,7 +591,7 @@ void Grid::RebuildVisibility() {
     ++revision_;
     RecordChange({}, true);
     for (auto& [coord, chunk] : chunks_) {
-        chunk->MarkDirty();
+        QueueDirtyChunk(coord);
     }
 }
 
@@ -565,12 +602,62 @@ void Grid::RebuildAll(const AtlasTexture& atlas) {
     for (auto& [coord, chunk] : chunks_) {
         const glm::ivec3 origin = coord * Chunk::kSize;
         chunk->MarkDirty();
-        chunk->RebuildMesh(origin, atlas, *registry_,
+        if (!chunk->RebuildMesh(origin, atlas, *registry_,
             [this](glm::ivec3 p) -> std::optional<Chunk::Neighbor> {
                 if (!HasBlockAt(p)) return std::nullopt;
                 return Chunk::Neighbor{GetBlockID(p), GetBlockLayers(p)};
-            }, [this](glm::ivec3 p) { return AnimatedVertices(p); });
+            }, [this](glm::ivec3 p) { return AnimatedVertices(p); }))
+            throw std::runtime_error("Failed to rebuild a block chunk mesh.");
     }
+    dirtyChunks_.clear();
+    queuedChunks_.clear();
+    RecordShadowMeshChange({}, true);
+}
+
+void Grid::BeginFrame(const AtlasTexture& atlas) {
+    if (meshFrame_++ % 3 == 0) RebuildDirtyMeshes(atlas);
+}
+
+void Grid::RebuildDirtyMeshes(const AtlasTexture& atlas) {
+    if (!registry_) return;
+    bool rebuilt = false;
+    const size_t count = meshFrame_ == 0 ? dirtyChunks_.size() : std::min<size_t>(4, dirtyChunks_.size());
+    for (size_t i = 0; i < count; ++i) {
+        const glm::ivec3 coord = dirtyChunks_.front();
+        dirtyChunks_.pop_front();
+        queuedChunks_.erase(coord);
+        const auto it = chunks_.find(coord);
+        if (it == chunks_.end()) continue;
+        Chunk* chunk = it->second.get();
+        if (!chunk->IsDirty()) continue;
+        const glm::vec3 origin(coord * Chunk::kSize);
+        ShadowMeshBounds bounds{origin - glm::vec3(0.5f), origin + glm::vec3(Chunk::kSize - 0.5f)};
+        if (chunk->IndexCount() > 0) {
+            bounds.min = glm::min(bounds.min, origin + chunk->MeshMin());
+            bounds.max = glm::max(bounds.max, origin + chunk->MeshMax());
+        }
+        if (!chunk->RebuildMesh(coord * Chunk::kSize, atlas, *registry_,
+            [this](glm::ivec3 p) -> std::optional<Chunk::Neighbor> {
+                if (!HasBlockAt(p)) return std::nullopt;
+                return Chunk::Neighbor{GetBlockID(p), GetBlockLayers(p)};
+            }, [this](glm::ivec3 p) { return AnimatedVertices(p); }))
+            throw std::runtime_error("Failed to rebuild a block chunk mesh.");
+        if (chunk->IndexCount() > 0) {
+            bounds.min = glm::min(bounds.min, origin + chunk->MeshMin());
+            bounds.max = glm::max(bounds.max, origin + chunk->MeshMax());
+        }
+        RecordShadowMeshChange(bounds);
+        rebuilt = true;
+    }
+    // Deferred geometry must invalidate cached shadows when it actually reaches the GPU.
+    if (rebuilt) ++animationShadowRevision_;
+}
+
+void Grid::QueueDirtyChunk(glm::ivec3 coord) {
+    const auto it = chunks_.find(coord);
+    if (it == chunks_.end()) return;
+    it->second->MarkDirty();
+    if (queuedChunks_.insert(coord).second) dirtyChunks_.push_back(coord);
 }
 
 int Grid::BlockCount() const {
@@ -613,6 +700,13 @@ bool Grid::SetBlockLayers(glm::ivec3 pos, uint8_t layers) {
     if (!block || !block->layers.enabled ||
         layers < block->layers.minLayers || layers > block->layers.maxLayers) return false;
     if (!it->second->SetBlockLayers(lp.x, lp.y, lp.z, layers)) return false;
+    QueueDirtyChunk(cc);
+    if (layers == block->layers.maxLayers && !block->decay.enabled &&
+        !block->temperatureTransform.enabled && block->growth.replacementName.empty() &&
+        !block->growth.replacementID)
+        RemoveUpdatingBlock(pos);
+    else
+        AddUpdatingBlock(pos, block->blockID);
     ++revision_;
     RecordChange(pos);
     MarkNeighborChunksDirty(pos, cc, lp);
@@ -670,45 +764,6 @@ Grid::LookedAtResult Grid::QueryLookedAt(const Camera& camera, float maxDistance
     return FindLookedAt(camera.position, camera.Forward(), maxDistance);
 }
 
-namespace {
-    struct Plane { float nx, ny, nz, d; };
-
-    std::array<Plane, 6> ExtractFrustumPlanes(const glm::mat4& pv) {
-        auto row = [&](int i) -> glm::vec4 {
-            return { pv[0][i], pv[1][i], pv[2][i], pv[3][i] };
-        };
-        auto toPlane = [](glm::vec4 v) -> Plane {
-            const float len = std::sqrt(v.x*v.x + v.y*v.y + v.z*v.z);
-            return { v.x/len, v.y/len, v.z/len, v.w/len };
-        };
-        const glm::vec4 r0 = row(0), r1 = row(1), r2 = row(2), r3 = row(3);
-        return {{
-            toPlane(r3 + r0),  // left
-            toPlane(r3 - r0),  // right
-            toPlane(r3 + r1),  // bottom
-            toPlane(r3 - r1),  // top
-            toPlane(r3 + r2),  // near
-            toPlane(r3 - r2),  // far
-        }};
-    }
-
-    bool ChunkInFrustum(const std::array<Plane, 6>& planes, const glm::ivec3& coord,
-                        const Chunk& chunk) {
-        const glm::vec3 origin = glm::vec3(coord * Chunk::kSize);
-        const glm::vec3 minPt = origin + chunk.MeshMin();
-        const glm::vec3 maxPt = origin + chunk.MeshMax();
-        constexpr float kFrustumPadding = 2.0f;
-        for (const auto& p : planes) {
-            const float px = (p.nx >= 0.0f) ? maxPt.x : minPt.x;
-            const float py = (p.ny >= 0.0f) ? maxPt.y : minPt.y;
-            const float pz = (p.nz >= 0.0f) ? maxPt.z : minPt.z;
-            if (p.nx*px + p.ny*py + p.nz*pz + p.d < -kFrustumPadding)
-                return false;
-        }
-        return true;
-    }
-}
-
 void Grid::Draw(Shader& shader, const AtlasTexture& atlas,
                 const glm::mat4& projection, const glm::mat4& view,
                 const glm::mat4& lightSpaceMatrix, TransparentRenderQueue* transparentQueue,
@@ -735,7 +790,8 @@ void Grid::Draw(Shader& shader, const AtlasTexture& atlas,
     shader.SetVec3("uCameraForward", cameraForward.x, cameraForward.y, cameraForward.z);
 
     const glm::mat4 pv     = projection * view;
-    const auto      planes = ExtractFrustumPlanes(pv);
+    const Frustum frustum(pv);
+    if (meshFrame_ == 0) RebuildDirtyMeshes(atlas);
     TransparentRenderQueue localQueue;
     TransparentRenderQueue& queue = transparentQueue ? *transparentQueue : localQueue;
     struct VisibleChunk {
@@ -750,16 +806,9 @@ void Grid::Draw(Shader& shader, const AtlasTexture& atlas,
         ? lightingRenderer->ChunkLightIndexCapacity() : 0;
 
     for (auto& [coord, chunk] : chunks_) {
-        if (chunk->IsDirty()) {
-            const glm::ivec3 origin = coord * Chunk::kSize;
-            chunk->RebuildMesh(origin, atlas, *registry_,
-                [this](glm::ivec3 p) -> std::optional<Chunk::Neighbor> {
-                    if (!HasBlockAt(p)) return std::nullopt;
-                    return Chunk::Neighbor{GetBlockID(p), GetBlockLayers(p)};
-                }, [this](glm::ivec3 p) { return AnimatedVertices(p); });
-        }
         if (chunk->IndexCount() == 0) continue;
-        if (!ChunkInFrustum(planes, coord, *chunk)) continue;
+        const glm::vec3 chunkOrigin(coord * Chunk::kSize);
+        if (!frustum.Intersects(chunkOrigin + chunk->MeshMin(), chunkOrigin + chunk->MeshMax())) continue;
 
         const glm::ivec3 origin = coord * Chunk::kSize;
         VisibleChunk entry{chunk.get(), origin};
@@ -825,19 +874,13 @@ void Grid::DrawShadowMap(Shader& shader, const AtlasTexture& atlas, const glm::m
                    static_cast<float>(MeshConstants::kTilePixelSize) / static_cast<float>(atlas.Width() > 0 ? atlas.Width() : 1),
                    static_cast<float>(MeshConstants::kTilePixelSize) / static_cast<float>(atlas.Height() > 0 ? atlas.Height() : 1));
     atlas.Bind(GL_TEXTURE0);
-    const auto planes = ExtractFrustumPlanes(lightSpaceMatrix);
+    const Frustum frustum(lightSpaceMatrix);
+    if (meshFrame_ == 0) RebuildDirtyMeshes(atlas);
 
     for (auto& [coord, chunk] : chunks_) {
-        if (chunk->IsDirty()) {
-            const glm::ivec3 origin = coord * Chunk::kSize;
-            chunk->RebuildMesh(origin, atlas, *registry_,
-                [this](glm::ivec3 p) -> std::optional<Chunk::Neighbor> {
-                    if (!HasBlockAt(p)) return std::nullopt;
-                    return Chunk::Neighbor{GetBlockID(p), GetBlockLayers(p)};
-                }, [this](glm::ivec3 p) { return AnimatedVertices(p); });
-        }
         if (chunk->IndexCount() == 0) continue;
-        if (!ChunkInFrustum(planes, coord, *chunk)) continue;
+        const glm::vec3 chunkOrigin(coord * Chunk::kSize);
+        if (!frustum.Intersects(chunkOrigin + chunk->MeshMin(), chunkOrigin + chunk->MeshMax())) continue;
 
         const glm::ivec3 origin = coord * Chunk::kSize;
         const glm::mat4 model = glm::translate(glm::mat4(1.0f), glm::vec3(origin));
@@ -1023,6 +1066,7 @@ void Grid::DrawFloatBlocks(const std::vector<FloatBlock>& blocks,
                            const glm::mat4& lightSpaceMatrix) {
     if (blocks.empty() || !registry_) return;
     if (!InitFallMesh()) return;
+    const Frustum frustum(projection * view);
 
     shader.Use();
     shader.SetInt("uAtlas", 0);
@@ -1045,6 +1089,7 @@ void Grid::DrawFloatBlocks(const std::vector<FloatBlock>& blocks,
     pglBindVertexArray(gFallVao);
 
     for (const FloatBlock& fb : blocks) {
+        if (!frustum.Intersects(fb.pos - glm::vec3(0.5f), fb.pos + glm::vec3(0.5f))) continue;
         const BlockData* data = registry_->Get(fb.blockID);
         if (!data) continue;
 
@@ -1118,6 +1163,7 @@ void Grid::DrawFloatBlocksShadow(const std::vector<FloatBlock>& blocks,
                                  const glm::mat4& lightSpaceMatrix) {
     if (blocks.empty()) return;
     if (!InitFallMesh()) return;
+    const Frustum frustum(lightSpaceMatrix);
 
     struct FaceLayout { int N, normalDir, U, V; bool flipU, flipV; };
     static constexpr FaceLayout kFaces[6] = {
@@ -1136,6 +1182,7 @@ void Grid::DrawFloatBlocksShadow(const std::vector<FloatBlock>& blocks,
     pglBindVertexArray(gFallVao);
 
     for (const FloatBlock& fb : blocks) {
+        if (!frustum.Intersects(fb.pos - glm::vec3(0.5f), fb.pos + glm::vec3(0.5f))) continue;
         const BlockData* data = registry_ ? registry_->Get(fb.blockID) : nullptr;
         if (!data) continue;
         const AtlasTexture& texture = data->Texture(atlas);

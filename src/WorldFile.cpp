@@ -348,6 +348,7 @@ bool WorldFile::Load(const std::string& path,
             if (!Compress::Decode(fileBuf.data(), fileBuf.size(), raw)) goto fail;
             std::size_t pos = 0;
             const std::size_t rawLen = raw.size();
+            if (rawLen % (version >= 6 ? 18 : 17) != 0) goto fail;
             while (pos + (version >= 6 ? 18 : 17) <= rawLen) {
                 BlockRecord r;
                 r.id = static_cast<uint32_t>(raw[pos])

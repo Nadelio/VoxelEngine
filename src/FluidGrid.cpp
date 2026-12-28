@@ -4,6 +4,8 @@
 #include <charconv>
 #include <cstdio>
 #include <cstring>
+#include <future>
+#include <optional>
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
@@ -13,6 +15,7 @@
 
 #include "MeshConstants.hpp"
 #include "TransparentRenderQueue.hpp"
+#include "Frustum.hpp"
 
 namespace {
     PFNGLGENVERTEXARRAYSPROC      fglGenVertexArrays       = nullptr;
@@ -207,10 +210,12 @@ void FluidGrid::RemoveFluid(int x, int y, int z) {
 }
 
 void FluidGrid::MarkDirtyAround(glm::ivec3 pos) {
-    for (int dx = -1; dx <= 1; ++dx)
-    for (int dy = -1; dy <= 1; ++dy)
-    for (int dz = -1; dz <= 1; ++dz) {
-        if (FluidChunk* chunk = GetChunk(WorldToChunk(pos + glm::ivec3(dx, dy, dz))))
+    const glm::ivec3 min = WorldToChunk(pos - glm::ivec3(1));
+    const glm::ivec3 max = WorldToChunk(pos + glm::ivec3(1));
+    for (int x = min.x; x <= max.x; ++x)
+    for (int y = min.y; y <= max.y; ++y)
+    for (int z = min.z; z <= max.z; ++z) {
+        if (FluidChunk* chunk = GetChunk({x, y, z}))
             chunk->dirty = true;
     }
 }
@@ -227,6 +232,8 @@ void FluidGrid::Clear() {
     }
     chunks_.clear();
     freezeCredits_.clear();
+    blockGrid_ = nullptr;
+    meshFrame_ = 0;
 }
 
 void FluidGrid::MarkAllDirty() {
@@ -254,7 +261,8 @@ void FluidGrid::Tick(
     const std::function<void(glm::ivec3, uint32_t)>& setBlock,
     const BlockRegistry& blocks,
     const std::function<float(glm::ivec3)>& temperatureAt,
-    double temperatureTickSeconds)
+    double temperatureTickSeconds,
+    bool parallel)
 {
     if (!registry_) return;
 
@@ -339,16 +347,16 @@ void FluidGrid::Tick(
         return cell.exists && cell.isSource && cell.fluidID == fluidID;
     };
 
-    for (const glm::ivec3& pos : candidates) {
-        if (pos.y < 0 || hasBlockAt(pos) || sourceSet.count(pos)) continue;
+    using State = std::pair<uint32_t, uint8_t>;
+    const auto evaluate = [&](glm::ivec3 pos) -> std::optional<State> {
+        if (pos.y < 0 || hasBlockAt(pos) || sourceSet.count(pos)) return std::nullopt;
         const uint32_t existingID = GetIDAtWorld(pos.x, pos.y, pos.z);
         const glm::ivec3 above = pos + glm::ivec3(0, 1, 0);
         const uint32_t aboveID = GetIDAtWorld(above.x, above.y, above.z);
         const FluidData* aboveFluid = registry_->Get(aboveID);
         if (aboveFluid && HasFluid(above.x, above.y, above.z) && !hasBlockAt(above) &&
             (existingID == 0 || existingID == aboveID)) {
-            newState[pos] = {aboveID, static_cast<uint8_t>(aboveFluid->sourceLevel)};
-            continue;
+            return State{aboveID, static_cast<uint8_t>(aboveFluid->sourceLevel)};
         }
 
         uint32_t nextID = existingID;
@@ -365,7 +373,27 @@ void FluidGrid::Tick(
                 nextLevel = static_cast<uint8_t>(level - 1);
             }
         }
-        if (nextLevel > 0) newState[pos] = {nextID, nextLevel};
+        if (nextLevel > 0) return State{nextID, nextLevel};
+        return std::nullopt;
+    };
+    if (parallel && candidates.size() >= 2048) {
+        const std::vector<glm::ivec3> positions(candidates.begin(), candidates.end());
+        std::vector<std::optional<State>> results(positions.size());
+        const auto evaluateRange = [&](size_t first, size_t last) {
+            for (size_t i = first; i < last; ++i) results[i] = evaluate(positions[i]);
+        };
+        std::vector<std::future<void>> workers;
+        const size_t stride = (positions.size() + 3) / 4;
+        for (size_t first = stride; first < positions.size(); first += stride)
+            workers.push_back(std::async(std::launch::async, evaluateRange, first,
+                                        std::min(first + stride, positions.size())));
+        evaluateRange(0, stride);
+        for (auto& worker : workers) worker.get();
+        for (size_t i = 0; i < positions.size(); ++i)
+            if (results[i]) newState[positions[i]] = *results[i];
+    } else {
+        for (glm::ivec3 pos : candidates)
+            if (const auto result = evaluate(pos)) newState[pos] = *result;
     }
 
     std::vector<glm::ivec3> newSources;
@@ -572,7 +600,7 @@ namespace {
     }
 }
 
-void FluidGrid::RebuildChunkMesh(glm::ivec3 chunkPos, FluidChunk& chunk, const AtlasTexture& atlas,
+bool FluidGrid::RebuildChunkMesh(glm::ivec3 chunkPos, FluidChunk& chunk, const AtlasTexture& atlas,
                                  const std::function<bool(glm::ivec3)>& hasBlockAt) {
     std::vector<float>    verts;
     std::vector<uint32_t> indices;
@@ -711,10 +739,10 @@ void FluidGrid::RebuildChunkMesh(glm::ivec3 chunkPos, FluidChunk& chunk, const A
     chunk.faces.clear();
     if (verts.empty()) {
         chunk.indexCount = 0;
-        return;
+        return true;
     }
 
-    if (!EnsureChunkGPU(chunk)) return;
+    if (!EnsureChunkGPU(chunk)) return false;
 
     for (std::size_t base = 0; base < verts.size(); base += 40) {
         glm::vec3 center(0.0f);
@@ -737,10 +765,8 @@ void FluidGrid::RebuildChunkMesh(glm::ivec3 chunkPos, FluidChunk& chunk, const A
                   indices.data(), GL_DYNAMIC_DRAW);
 
     chunk.indexCount = static_cast<int>(indices.size());
-    std::fprintf(stderr, "[FluidDebug] RebuildChunkMesh (%d,%d,%d): %d vertices, %d indices\n",
-                 chunkPos.x, chunkPos.y, chunkPos.z,
-                 static_cast<int>(verts.size() / 10), chunk.indexCount);
     fglBindVertexArray(0);
+    return true;
 }
 
 bool FluidGrid::EnsureChunkGPU(FluidChunk& chunk) {
@@ -782,7 +808,8 @@ void FluidGrid::RebuildAll(const AtlasTexture& atlas,
             chunk.dirty = false;
             continue;
         }
-        RebuildChunkMesh(pos, chunk, atlas, hasBlockAt);
+        if (!RebuildChunkMesh(pos, chunk, atlas, hasBlockAt))
+            throw std::runtime_error("Failed to rebuild a fluid chunk mesh.");
         chunk.dirty = false;
     }
 }
@@ -793,12 +820,21 @@ void FluidGrid::Draw(Shader& shader, const AtlasTexture& atlas,
                      const std::function<bool(glm::ivec3)>& hasBlockAt,
                      TransparentRenderQueue* transparentQueue)
 {
-    if (!LoadGLFunctions()) return;
+    if (!LoadGLFunctions()) throw std::runtime_error("Fluid mesh OpenGL functions unavailable.");
 
+    const Frustum frustum(projection * view);
+    const auto visible = [&](glm::ivec3 pos) {
+        const glm::vec3 origin(pos * kChunkSize);
+        return frustum.Intersects(origin - glm::vec3(0.5f),
+                                  origin + glm::vec3(kChunkSize - 0.5f));
+    };
     for (auto& [pos, chunk] : chunks_) {
-        if (chunk.dirty) {
-            if (chunk.cellCount > 0)
-                RebuildChunkMesh(pos, chunk, atlas, hasBlockAt);
+        if (chunk.dirty && (meshFrame_ == 0 || (meshFrame_ - 1) % 3 == 0) &&
+            (chunk.cellCount == 0 || visible(pos))) {
+            if (chunk.cellCount > 0) {
+                if (!RebuildChunkMesh(pos, chunk, atlas, hasBlockAt))
+                    throw std::runtime_error("Failed to rebuild a fluid chunk mesh.");
+            }
             else {
                 chunk.indexCount = 0;
                 chunk.faces.clear();
@@ -826,7 +862,7 @@ void FluidGrid::Draw(Shader& shader, const AtlasTexture& atlas,
     TransparentRenderQueue localQueue;
     TransparentRenderQueue& queue = transparentQueue ? *transparentQueue : localQueue;
     for (auto& [pos, chunk] : chunks_) {
-        if (chunk.indexCount == 0 || chunk.vao == 0) continue;
+        if (chunk.indexCount == 0 || chunk.vao == 0 || !visible(pos)) continue;
         for (uint32_t i = 0; i < chunk.faces.size(); ++i) {
             queue.Add(chunk.faces[i].center, chunk.faces[i].normal, glm::ivec3(0), chunk.vao,
                       static_cast<size_t>(i) * 6, 6, shader);

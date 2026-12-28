@@ -6,10 +6,10 @@
 
 #include "Grid.hpp"
 
-// Format (version 1):
+// Format (version 4; readers accept versions 1-4):
 // Header
 //   [4]  magic        : "VXLS"
-//   [1]  version      : uint8  (1=current)
+//   [1]  version      : uint8  (4=current)
 //   [4]  originX      : int32_t  (little-endian)
 //   [4]  originY      : int32_t
 //   [4]  originZ      : int32_t
@@ -23,6 +23,9 @@
 //   [4]  x            : int32_t  (relative to structure origin)
 //   [4]  y            : int32_t
 //   [4]  z            : int32_t
+//   [1]  rotation     : uint8 (v2+)
+//   [1]  layers       : uint8 (v4+; older files restore full-height layers)
+// Versions 3+ compress the block records with Compress::Encode.
 //
 // All multi-byte integers are little-endian.
 //

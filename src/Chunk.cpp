@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <utility>
 #include <vector>
 
 #include <SDL3/SDL.h>
@@ -205,11 +206,17 @@ bool Chunk::RebuildMesh(glm::ivec3 chunkOrigin, const AtlasTexture& atlas, const
     const auto heightOf = [](const BlockData& block, uint8_t layers) {
         return block.layers.Height(layers);
     };
+    std::vector<std::pair<const BlockData*, bool>> transparency;
     const auto seeThrough = [&](const BlockData& block) {
-        return block.IsSeeThrough(atlas);
+        for (const auto& entry : transparency)
+            if (entry.first == &block) return entry.second;
+        const bool result = block.IsSeeThrough(atlas);
+        // A lazily uploaded custom atlas can change its alpha metadata during this rebuild.
+        if (!block.customAtlas || block.customAtlas->TextureID() != 0)
+            transparency.emplace_back(&block, result);
+        return result;
     };
-    const auto blocksFace = [&](const BlockData& current, const Neighbor& neighbor) {
-        const BlockData* other = registry.Get(neighbor.blockID);
+    const auto blocksFace = [&](const BlockData& current, const BlockData* other) {
         if (!other) return true;
         if (other->model != BlockModel::Cube && other->model != BlockModel::Custom) return false;
         if (seeThrough(current)) return current.blockID == other->blockID;
@@ -231,44 +238,58 @@ bool Chunk::RebuildMesh(glm::ivec3 chunkOrigin, const AtlasTexture& atlas, const
     MaskCell mask   [kSize][kSize];
     bool     visited[kSize][kSize];
 
+    glm::ivec3 occupiedMin(kSize), occupiedMax(-1);
+    const BlockData* blockTypes[kSize][kSize][kSize]{};
+    ForEachBlock([&](int x, int y, int z, uint32_t id, uint8_t) {
+        occupiedMin = glm::min(occupiedMin, glm::ivec3(x, y, z));
+        occupiedMax = glm::max(occupiedMax, glm::ivec3(x, y, z));
+        blockTypes[x][y][z] = registry.Get(id);
+    });
+
     for (int f = 0; f < 6; ++f) {
         const FaceInfo& fi = kFaceInfo[f];
         const int N = fi.normalAxis;
         const int U = fi.uAxis;
         const int V = fi.vAxis;
 
-        for (int d = 0; d < kSize; ++d) {
-            for (int u = 0; u < kSize; ++u) {
-            for (int v = 0; v < kSize; ++v) {
-                glm::ivec3 lp{};
-                lp[N] = d; lp[U] = u; lp[V] = v;
-
-                if (!blocks_[lp.x][lp.y][lp.z].exists) { mask[u][v] = {}; continue; }
-
-                glm::ivec3 np = lp;
-                np[N] += fi.normalDir;
-
-                const uint32_t blockID = blocks_[lp.x][lp.y][lp.z].blockID;
-                const BlockData* blockData = registry.Get(blockID);
+        for (int d = occupiedMin[N]; d <= occupiedMax[N]; ++d) {
+            for (int u = occupiedMin[U]; u <= occupiedMax[U]; ++u) {
+            for (int v = occupiedMin[V]; v <= occupiedMax[V]; ++v) {
+                int local[3]{};
+                local[N] = d; local[U] = u; local[V] = v;
+                const CellData& cell = blocks_[local[0]][local[1]][local[2]];
+                const BlockData* blockData = blockTypes[local[0]][local[1]][local[2]];
                 if (!blockData) { mask[u][v] = {}; continue; }
-                if (heightOf(*blockData, blocks_[lp.x][lp.y][lp.z].layers) < 1.0f) {
+                if (heightOf(*blockData, cell.layers) < 1.0f ||
+                    (blockData->model != BlockModel::Cube &&
+                     (blockData->model != BlockModel::Custom ||
+                      !blockData->customModelVertices.empty()))) {
                     mask[u][v] = {}; continue;
                 }
-                if (const auto neighbor = neighborAt(np); neighbor && blocksFace(*blockData, *neighbor)) {
-                    const BlockData* other = registry.Get(neighbor->blockID);
-                    const float neighborHeight = other ? heightOf(*other, neighbor->layers) : 1.0f;
+                int adjacent[3] = {local[0], local[1], local[2]};
+                adjacent[N] += fi.normalDir;
+                bool neighborExists = false;
+                const BlockData* other = nullptr;
+                uint8_t neighborLayers = 0;
+                if (adjacent[N] >= 0 && adjacent[N] < kSize) {
+                    const CellData& neighbor = blocks_[adjacent[0]][adjacent[1]][adjacent[2]];
+                    neighborExists = neighbor.exists;
+                    other = blockTypes[adjacent[0]][adjacent[1]][adjacent[2]];
+                    neighborLayers = neighbor.layers;
+                } else if (const auto neighbor = neighborAtWorld(
+                               chunkOrigin + glm::ivec3(adjacent[0], adjacent[1], adjacent[2]))) {
+                    neighborExists = true;
+                    other = registry.Get(neighbor->blockID);
+                    neighborLayers = neighbor->layers;
+                }
+                if (neighborExists && blocksFace(*blockData, other)) {
+                    const float neighborHeight = other ? heightOf(*other, neighborLayers) : 1.0f;
                     if (neighborHeight >= 1.0f || f == 4) {
                         mask[u][v] = {}; continue;
                     }
                 }
-                if (blockData->model != BlockModel::Cube &&
-                    (blockData->model != BlockModel::Custom ||
-                     !blockData->customModelVertices.empty())) {
-                    mask[u][v] = {};
-                    continue;
-                }
 
-                const uint8_t rot = blocks_[lp.x][lp.y][lp.z].rotation;
+                const uint8_t rot = cell.rotation;
                 const int srcFace = (rot < 6) ? kFaceRemap[rot][f] : f;
                 const FaceTile& tile = blockData->faceTiles.at(static_cast<std::size_t>(srcFace));
                 const size_t material = materialFor(*blockData);
@@ -279,8 +300,8 @@ bool Chunk::RebuildMesh(glm::ivec3 chunkOrigin, const AtlasTexture& atlas, const
 
             memset(visited, 0, sizeof(visited));
 
-            for (int u0 = 0; u0 < kSize; ++u0) {
-            for (int v0 = 0; v0 < kSize; ++v0) {
+            for (int u0 = occupiedMin[U]; u0 <= occupiedMax[U]; ++u0) {
+            for (int v0 = occupiedMin[V]; v0 <= occupiedMax[V]; ++v0) {
                 if (!mask[u0][v0].exists || visited[u0][v0]) continue;
 
                 const MaskCell& cell = mask[u0][v0];
@@ -289,12 +310,12 @@ bool Chunk::RebuildMesh(glm::ivec3 chunkOrigin, const AtlasTexture& atlas, const
                 const float tileH = float(MeshConstants::kTilePixelSize) / float(std::max(1, material.atlas->Height()));
 
                 int W = 1;
-                while (u0 + W < kSize && mask[u0 + W][v0] == cell && !visited[u0 + W][v0])
+                while (u0 + W <= occupiedMax[U] && mask[u0 + W][v0] == cell && !visited[u0 + W][v0])
                     ++W;
 
                 int H = 1;
                 for (;;) {
-                    if (v0 + H >= kSize) break;
+                    if (v0 + H > occupiedMax[V]) break;
                     bool ok = true;
                     for (int w = 0; w < W && ok; ++w)
                         ok = (mask[u0 + w][v0 + H] == cell) && !visited[u0 + w][v0 + H];
@@ -499,8 +520,8 @@ bool Chunk::RebuildMesh(glm::ivec3 chunkOrigin, const AtlasTexture& atlas, const
             offset[fi.normalAxis] = fi.normalDir;
             const auto neighbor = neighborAt(glm::ivec3(lx, ly, lz) + offset);
             float lower = 0.0f;
-            if (neighbor && blocksFace(*blockData, *neighbor)) {
-                const BlockData* other = registry.Get(neighbor->blockID);
+            const BlockData* other = neighbor ? registry.Get(neighbor->blockID) : nullptr;
+            if (neighbor && blocksFace(*blockData, other)) {
                 const float otherHeight = other ? heightOf(*other, neighbor->layers) : 1.0f;
                 if (f == 5 && otherHeight >= 1.0f) continue;
                 if (f != 4 && f != 5) lower = otherHeight;

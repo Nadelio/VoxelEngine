@@ -59,7 +59,7 @@ bool StructureFile::Save(const std::string& path,
     if (!f) return false;
 
     if (std::fwrite("VXLS", 1, 4, f) != 4)   goto fail;
-    if (!writeU8 (f, 3))                      goto fail;
+    if (!writeU8 (f, 4))                      goto fail;
     if (!writeI32(f, header.origin.x))        goto fail;
     if (!writeI32(f, header.origin.y))        goto fail;
     if (!writeI32(f, header.origin.z))        goto fail;
@@ -82,6 +82,7 @@ bool StructureFile::Save(const std::string& path,
             pushU32(static_cast<uint32_t>(pos.y));
             pushU32(static_cast<uint32_t>(pos.z));
             raw.push_back(grid.GetBlockRotation(pos));
+            raw.push_back(grid.GetBlockLayers(pos));
         });
         std::vector<uint8_t> payload;
         if (!Compress::Encode(raw.data(), raw.size(), payload)) goto fail;
@@ -108,7 +109,7 @@ bool StructureFile::Load(const std::string& path,
     if (std::fread(magic, 1, 4, f) != 4 || std::memcmp(magic, "VXLS", 4) != 0) goto fail;
 
     uint8_t version;
-    if (!readU8(f, version) || version < 1 || version > 3) goto fail;
+    if (!readU8(f, version) || version < 1 || version > 4) goto fail;
 
     if (!readI32(f, h.origin.x)) goto fail;
     if (!readI32(f, h.origin.y)) goto fail;
@@ -123,10 +124,10 @@ bool StructureFile::Load(const std::string& path,
     }
 
     {
-        struct BlockRecord { uint32_t id; int32_t x, y, z; uint8_t rotation = 0; };
+        struct BlockRecord { uint32_t id; int32_t x, y, z; uint8_t rotation = 0; uint8_t layers = 0; };
         std::vector<BlockRecord> records;
 
-        if (version == 3) {
+        if (version >= 3) {
             std::vector<uint8_t> fileBuf;
             {
                 uint8_t chunk[4096];
@@ -138,7 +139,9 @@ bool StructureFile::Load(const std::string& path,
             if (!Compress::Decode(fileBuf.data(), fileBuf.size(), raw)) goto fail;
             std::size_t pos = 0;
             const std::size_t rawLen = raw.size();
-            while (pos + 17 <= rawLen) {
+            const std::size_t recordSize = version >= 4 ? 18 : 17;
+            if (rawLen % recordSize != 0) goto fail;
+            while (pos + recordSize <= rawLen) {
                 BlockRecord r;
                 r.id = static_cast<uint32_t>(raw[pos])
                      | (static_cast<uint32_t>(raw[pos+1]) <<  8)
@@ -161,6 +164,7 @@ bool StructureFile::Load(const std::string& path,
                     | (static_cast<uint32_t>(raw[pos+3]) << 24));
                 pos += 4;
                 r.rotation = raw[pos++];
+                if (version >= 4) r.layers = raw[pos++];
                 records.push_back(r);
             }
         } else {
@@ -182,7 +186,12 @@ bool StructureFile::Load(const std::string& path,
 
         grid.Clear();
         for (const auto& r : records) {
-            grid.AddBlockBulk(r.x, r.y, r.z, r.id, r.rotation);
+            uint8_t layers = r.layers;
+            if (version < 4 && grid.GetRegistry()) {
+                const BlockData* block = grid.GetRegistry()->Get(r.id);
+                if (block && block->layers.enabled) layers = block->layers.maxLayers;
+            }
+            grid.AddBlockBulk(r.x, r.y, r.z, r.id, r.rotation, layers);
         }
     }
 
@@ -206,7 +215,7 @@ bool StructureFile::ReadHeader(const std::string& path, Header& headerOut) {
 
     {
         uint8_t version;
-        if (!readU8(f, version) || version < 1 || version > 3) goto fail;
+        if (!readU8(f, version) || version < 1 || version > 4) goto fail;
     }
 
     if (!readI32(f, h.origin.x)) goto fail;

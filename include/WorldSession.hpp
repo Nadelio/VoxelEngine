@@ -68,10 +68,14 @@ struct WorldSession {
 	// Feed one SDL event to the world session. Only acts while PLAYING or PAUSE_MENU.
 	void ProcessEvent(const SDL_Event& event, AppContext& ctx);
 
+	struct FrameTimings {
+		double simulation = 0, meshes = 0, fluids = 0, sunShadows = 0, lights = 0;
+		double skylight = 0, pointShadows = 0, draw = 0;
+	};
 	// Run one full frame: physics update, 3D render, ImGui overlay (including
-	// debugOverlay.NewFrame / Render).
+	// debugOverlay.NewFrame / Render). Optional timings measure CPU stages without waiting for the GPU.
 	// Returns true if the player chose "Save and Quit" and we returned to MAIN_MENU.
-	bool Frame(double dt, int displayedFps, int winW, int winH, AppContext& ctx);
+	bool Frame(double dt, int displayedFps, int winW, int winH, AppContext& ctx, FrameTimings* timings = nullptr);
 	bool SetHeldAnimationState(const std::string& state) { return handModel_.SetAnimationState(state); }
 
 private:
@@ -81,6 +85,7 @@ private:
 	void DrawLightingEditor(const AppContext& ctx, int winW);
 	void UpdateFluidState(AppContext& ctx, bool sprinting);
 	void StepTemperatureTransforms(double dt, AppContext& ctx);
+	void UpdateSkylight(AppContext& ctx);
 	bool EnsureShadowResources();
 	glm::mat4 BuildLightSpaceMatrix(const AppContext& ctx) const;
 	void RenderShadowPass(const AppContext& ctx, const glm::mat4& lightSpaceMatrix, int winW, int winH);

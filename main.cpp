@@ -144,7 +144,13 @@ namespace {
 }
 
 int main(int argc, char** argv) {
-	const bool renderBenchmark = argc == 2 && std::strcmp(argv[1], "--render-benchmark") == 0;
+	const bool firstTorchBenchmark = argc == 2 && std::strcmp(argv[1], "--first-torch-benchmark") == 0;
+	const bool torchBenchmark = firstTorchBenchmark ||
+		(argc == 2 && std::strcmp(argv[1], "--torch-benchmark") == 0);
+	const bool emitterBenchmark = torchBenchmark ||
+		(argc == 2 && std::strcmp(argv[1], "--emitter-benchmark") == 0);
+	const bool renderBenchmark = emitterBenchmark ||
+		(argc == 2 && std::strcmp(argv[1], "--render-benchmark") == 0);
 	// init SDL and OpenGL
 	if(!SDL_Init(SDL_INIT_VIDEO)) {
 		std::fprintf(stderr, "SDL_Init failed: %s\n", SDL_GetError());
@@ -236,6 +242,7 @@ int main(int argc, char** argv) {
 		std::fprintf(stderr, "DebugOverlay (ImGui) initialization failed.\n");
 		quit(1);
 	}
+	if(renderBenchmark) ImGui::GetIO().IniFilename = nullptr;
 	const ImGuiStyle imguiDefaultStyle = ImGui::GetStyle(); // snapshot clean defaults for scaling
 
 	// init hotbar
@@ -335,6 +342,8 @@ int main(int argc, char** argv) {
 	WorldSession worldSession;
 	MenuSession  menuSession;
 	ctx.menuSession = &menuSession;
+	uint32_t benchmarkEmitterID = 0, benchmarkStoneID = 0;
+	int benchmarkPlacementY = 260;
 
 	if(renderBenchmark) {
 		int pixelWidth = 0, pixelHeight = 0;
@@ -347,13 +356,56 @@ int main(int argc, char** argv) {
 		TerrainGen::Params params;
 		params.seed = 12345;
 		params.structuresDir = (std::filesystem::path(blocksDataPath).parent_path() / "structures").string();
+		const Uint64 generationStart = SDL_GetPerformanceCounter();
 		TerrainGen::Generate(grid, blockRegistry, &biomeRegistry, params);
 		TerrainGen::GenerateFluids(fluidGrid, grid, blockRegistry, fluidRegistry, &biomeRegistry, params);
+		if(emitterBenchmark) {
+			const BlockData* stone = blockRegistry.GetByName("STONE");
+			if(!stone) {
+				std::fprintf(stderr, "Emitter benchmark requires STONE.\n");
+				return 1;
+			}
+			benchmarkStoneID = stone->blockID;
+			const BlockData* source = torchBenchmark ? blockRegistry.GetByName("TORCH") : stone;
+			if(!source) {
+				std::fprintf(stderr, "Torch benchmark requires TORCH.\n");
+				return 1;
+			}
+			BlockData emitter = *source;
+			benchmarkEmitterID = blockRegistry.AbsoluteIDCount() +
+				static_cast<uint32_t>(fluidRegistry.Fluids().size());
+			emitter.blockID = benchmarkEmitterID;
+			emitter.name = "BENCHMARK_EMITTER";
+			if(!torchBenchmark) emitter.emitsLight = BlockLightEmission{};
+			if(!blockRegistry.Register(emitter)) {
+				std::fprintf(stderr, "Could not register benchmark emitter.\n");
+				return 1;
+			}
+			if(!firstTorchBenchmark) {
+				for(int x : {-24, -8, 8, 24})
+					for(int z : {-16, 16}) {
+						int y = 260;
+						while(grid.HasBlockAt({x, y, z})) ++y;
+						if(!grid.AddBlock(x, y, z, benchmarkEmitterID)) {
+							std::fprintf(stderr, "Could not place initial benchmark emitter.\n");
+							return 1;
+						}
+					}
+			}
+			while(grid.HasBlockAt({0, benchmarkPlacementY, 0}) ||
+			      grid.HasBlockAt({1, benchmarkPlacementY, 0}) ||
+			      grid.HasBlockAt({2, benchmarkPlacementY, 0}))
+				++benchmarkPlacementY;
+		}
 		WorldFile::Header header;
 		header.seed = params.seed;
+		const Uint64 entryStart = SDL_GetPerformanceCounter();
 		worldSession.Enter(ctx, header, "benchmark-unsaved.world", false);
-		ctx.gameState = GameState::PLAYING;
-		for(int x = 0; x < 8; ++x) {
+		std::fprintf(stderr, "Benchmark loading: generation %.2f ms, world entry %.2f ms\n",
+			1000.0 * static_cast<double>(entryStart - generationStart) / SDL_GetPerformanceFrequency(),
+			1000.0 * static_cast<double>(SDL_GetPerformanceCounter() - entryStart) / SDL_GetPerformanceFrequency());
+		ctx.gameState = emitterBenchmark ? GameState::PAUSE_MENU : GameState::PLAYING;
+		for(int x = 0; !emitterBenchmark && x < 8; ++x) {
 			for(int z = 0; z < 8; ++z) {
 				PointLight light;
 				light.position = {static_cast<float>(x * 4 - 14),
@@ -364,8 +416,10 @@ int main(int argc, char** argv) {
 				worldSession.lighting.Add(light);
 			}
 		}
-		std::fprintf(stderr, "Benchmark: 1920x1080, seed 12345, %dx%d world, 64 shadowed lights, GPU: %s\n",
+		std::fprintf(stderr, "Benchmark: 1920x1080, seed 12345, %dx%d world, %s, GPU: %s\n",
 		             params.worldWidth, params.worldDepth,
+		             firstTorchBenchmark ? "no initial emitters; physics paused to isolate placement" :
+		             emitterBenchmark ? "8 placed emitters; physics paused to isolate placement" : "64 shadowed lights",
 		             reinterpret_cast<const char*>(glGetString(GL_RENDERER)));
 	}
 
@@ -380,15 +434,26 @@ int main(int argc, char** argv) {
 	constexpr int benchmarkSampleFrames = 60;
 	int benchmarkFrames = 0;
 	std::vector<double> benchmarkTimes;
+	std::vector<double> benchmarkStartupTimes;
 
 	while(true) {
 		const Uint64 benchmarkStart = renderBenchmark ? SDL_GetPerformanceCounter() : 0;
+		WorldSession::FrameTimings frameTimings;
+		if(emitterBenchmark && (benchmarkFrames == 120 || benchmarkFrames == 140 || benchmarkFrames == 160)) {
+			const int x = (benchmarkFrames - 120) / 20;
+			if(!grid.AddBlock(x, benchmarkPlacementY, 0, x < 2 ? benchmarkEmitterID : benchmarkStoneID)) {
+				std::fprintf(stderr, "Could not place benchmark block.\n");
+				return 1;
+			}
+		}
 		// fps calculation
 		const Uint64 counter = SDL_GetPerformanceCounter();
-		const double dt      = static_cast<double>(counter - previousCounter)
-		                       / static_cast<double>(SDL_GetPerformanceFrequency());
+		const double frameSeconds = static_cast<double>(counter - previousCounter)
+		                            / static_cast<double>(SDL_GetPerformanceFrequency());
+		// Do not turn a rendering stall into seconds of physics and world-update catch-up.
+		const double dt = std::min(frameSeconds, 0.05);
 		previousCounter = counter;
-		fpsAccumulatedSeconds += dt;
+		fpsAccumulatedSeconds += frameSeconds;
 		++fpsFrameCount;
 		if(fpsAccumulatedSeconds >= 0.25) {
 			displayedFps = static_cast<int>(
@@ -449,13 +514,20 @@ int main(int argc, char** argv) {
 		glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
 
 		if(ctx.gameState == GameState::PLAYING || ctx.gameState == GameState::PAUSE_MENU) {
-			if(worldSession.Frame(dt, displayedFps, winWidth, winHeight, ctx)) {
+			if(worldSession.Frame(dt, displayedFps, winWidth, winHeight, ctx,
+			                      emitterBenchmark ? &frameTimings : nullptr)) {
 				menuSession.worldEntries.clear();
 				menuSession.selectedIdx = -1;
 			}
 		} else {
 			if(menuSession.Frame(winWidth, winHeight, ctx, worldSession)) {
 				goto stop_mainloop;
+			}
+			if(ctx.gameState == GameState::PLAYING) {
+				// World loading occurred inside the menu frame; it is not simulation time.
+				previousCounter = SDL_GetPerformanceCounter();
+				fpsAccumulatedSeconds = 0.0;
+				fpsFrameCount = 0;
 			}
 		}
 
@@ -472,11 +544,36 @@ int main(int argc, char** argv) {
 		SDL_GL_SwapWindow(window.get());
 		if(renderBenchmark) {
 			glFinish();
-			if(benchmarkFrames++ >= benchmarkWarmupFrames) {
-				benchmarkTimes.push_back(1000.0 * static_cast<double>(SDL_GetPerformanceCounter() - benchmarkStart) /
-				                         static_cast<double>(SDL_GetPerformanceFrequency()));
+			const double frameMs = 1000.0 * static_cast<double>(SDL_GetPerformanceCounter() - benchmarkStart) /
+			                       static_cast<double>(SDL_GetPerformanceFrequency());
+			if(benchmarkFrames < 5 || frameMs >= 100.0 ||
+			   (emitterBenchmark && benchmarkFrames >= 120 && (benchmarkFrames - 120) % 20 < 8))
+				std::fprintf(stderr, "Benchmark frame %d: %.2f ms (simulation dt %.2f ms, falling blocks %zu)\n",
+					benchmarkFrames + 1, frameMs, dt * 1000.0, physics.GetFallingBlocks().size());
+			if(emitterBenchmark && benchmarkFrames >= 120 && (benchmarkFrames - 120) % 20 < 8)
+				std::fprintf(stderr, "Placement phases: simulation %.2f, meshes %.2f, fluids %.2f, sun %.2f, lights %.2f, sky %.2f, point shadows %.2f, draw %.2f ms\n",
+					frameTimings.simulation, frameTimings.meshes, frameTimings.fluids, frameTimings.sunShadows, frameTimings.lights,
+					frameTimings.skylight, frameTimings.pointShadows, frameTimings.draw);
+			if(benchmarkFrames++ < benchmarkWarmupFrames) {
+				benchmarkStartupTimes.push_back(frameMs);
+			} else {
+				benchmarkTimes.push_back(frameMs);
 			}
 			if(benchmarkTimes.size() == benchmarkSampleFrames) {
+				if(emitterBenchmark) {
+					const char* labels[] = {
+						firstTorchBenchmark ? "emitter 0->1" : "emitter 8->9",
+						firstTorchBenchmark ? "emitter 1->2" : "emitter 9->10", "non-emitting block"};
+					for(int i = 0; i < 3; ++i) {
+						const auto begin = benchmarkTimes.begin() + i * 20;
+						std::fprintf(stderr, "Placement benchmark %s: first frame %.2f ms, eight-frame maximum %.2f ms\n",
+							labels[i], *begin, *std::max_element(begin, begin + 8));
+					}
+				}
+				const auto slowest = std::max_element(benchmarkStartupTimes.begin(), benchmarkStartupTimes.end());
+				std::fprintf(stderr, "Benchmark startup maximum: %.2f ms at frame %zu (%d frames)\n",
+					*slowest, static_cast<std::size_t>(slowest - benchmarkStartupTimes.begin()) + 1,
+					benchmarkWarmupFrames);
 				double totalMs = 0.0;
 				for(double ms : benchmarkTimes) totalMs += ms;
 				std::sort(benchmarkTimes.begin(), benchmarkTimes.end());

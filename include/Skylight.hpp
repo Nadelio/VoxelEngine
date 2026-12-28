@@ -43,6 +43,14 @@ private:
         std::size_t operator()(const glm::ivec2& position) const noexcept;
     };
     static std::uint32_t Neighbor(const std::vector<Page>& pages, std::uint32_t index, int direction);
+    static void AddPages(std::vector<Page>& pages,
+                         std::unordered_map<glm::ivec3, std::uint32_t, Hash>& indices, glm::ivec3 center);
+    static void LinkPages(std::vector<Page>& pages,
+                          const std::unordered_map<glm::ivec3, std::uint32_t, Hash>& indices);
+    static void Propagate(const std::vector<Page>& pages, std::vector<std::uint8_t>& light,
+                          std::vector<std::uint32_t>& queue);
+    bool TargetCovered(glm::ivec3 coord) const;
+    void ExpandTargets(const std::vector<glm::ivec3>& targetChunks);
 
     std::vector<Page> pages_;
     std::vector<std::uint8_t> light_;
@@ -54,6 +62,8 @@ private:
     std::uint64_t gridRevision_ = 0;
     std::uint64_t registryRevision_ = 0;
     std::uint64_t atlasRevision_ = 0;
+    bool fullUpload_ = true;
+    std::vector<std::uint32_t> dirtyPages_;
     GLuint pageBuffer_ = 0;
     GLuint lightBuffer_ = 0;
     GLuint pageTexture_ = 0;
