@@ -251,6 +251,11 @@ bool StructureFile::LoadDef(const std::string& path, Def& defOut) {
             if (!val.IsObject()) return false;
             const auto& obj = val.AsObject();
 
+            if (const auto* nv = obj.Get("name")) {
+                if (!nv->IsString() || nv->AsString().empty()) return false;
+                d.name = nv->AsString();
+            }
+
             if (const auto* fv = obj.Get("frequency")) {
                 if      (fv->IsFloat()) d.frequency = static_cast<float>(fv->AsFloat());
                 else if (fv->IsInt())   d.frequency = static_cast<float>(fv->AsInt());

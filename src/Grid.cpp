@@ -232,6 +232,7 @@ void Grid::AddUpdatingBlock(glm::ivec3 pos, uint32_t blockID) {
     if (block->temperatureTransform.enabled) temperatureBlocks_.insert(pos);
     if (!block->decay.enabled && !block->temperatureTransform.enabled &&
         block->layers.enabled && block->growth.replacementName.empty() &&
+        block->growth.structureName.empty() &&
         !block->growth.replacementID && GetBlockLayers(pos) >= block->layers.maxLayers)
         return;
     const auto result = updatingBlockIndices_.emplace(pos, updatingBlocks_.size());
@@ -714,6 +715,7 @@ bool Grid::SetBlockLayers(glm::ivec3 pos, uint8_t layers) {
     QueueDirtyChunk(cc);
     if (layers == block->layers.maxLayers && !block->decay.enabled &&
         !block->temperatureTransform.enabled && block->growth.replacementName.empty() &&
+        block->growth.structureName.empty() &&
         !block->growth.replacementID)
         RemoveUpdatingBlock(pos);
     else

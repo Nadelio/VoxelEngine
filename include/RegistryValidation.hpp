@@ -55,13 +55,8 @@ inline std::vector<std::string> RegistryReferenceWarnings(const BlockRegistry& b
             warn(owner, "decay.replacement", block.decay.replacementName);
         if (block.growth.replacementID && !blocks.Get(*block.growth.replacementID))
             warn(owner, "growth.replacement", std::to_string(*block.growth.replacementID));
-        if (!block.growth.replacementName.empty() && block.growth.replacementName != "OAK_TREE" &&
-            !blocks.GetByName(block.growth.replacementName))
+        if (!block.growth.replacementName.empty() && !blocks.GetByName(block.growth.replacementName))
             warn(owner, "growth.replacement", block.growth.replacementName);
-        if (block.growth.replacementName == "OAK_TREE") {
-            if (!blocks.GetByName("OAK_LOG")) warn(owner, "growth.OAK_TREE", "OAK_LOG");
-            if (!blocks.GetByName("OAK_LEAVES")) warn(owner, "growth.OAK_TREE", "OAK_LEAVES");
-        }
         if (fluids && block.temperatureTransform.enabled) {
             const auto& rule = block.temperatureTransform;
             if (!rule.replacementName.empty()) {

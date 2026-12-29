@@ -96,7 +96,7 @@ rules: {
         # interval bounds must be positive, finite, and ordered. A range
         # samples a fresh delay for each scheduled growth check.
         # Without replacement, growth requires layers and adds one layer.
-        # OAK_TREE is a special replacement, other names/IDs are blocks.
+        # A tag or ID names a block, a string is the id of a structure as defined by its .data file
         growth: {
             interval: float | int | range<float> | range<int> where range_min(value) > 0 = 30.0
             replacement: tag | [tag: (1, 1)] | str | int = none

@@ -30,9 +30,9 @@
 #   #                intensity: 0.9..1.1, range: 7.0..8.0, flicker_period: 1.5 },
 #   # Position is relative to the block center in model units; color defaults to white.
 #   # Ranges may be fixed numbers. Without flicker_period their midpoints stay constant.
-#   growth : { interval : <seconds or min..max>, replacement : <block tag, name, or ID>, biome : tag[...] },
-#     # presence enables growth, OAK_TREE creates a trunk/canopy, other replacements swap this block
-#     # interval ranges choose a new random delay for each growth check, bounds must be positive
+#   growth : { interval : <seconds or min..max>, replacement : <block tag, block ID, or structure string>, biome : tag[...] },
+#   # strings name a structure ID or .struct file stem in assets/data/structures
+#   # interval ranges choose a new random delay for each growth check, bounds must be positive
 #   layers : {
 #     min : <int>, max : <int>, default : <int>,
 #     placed : <int or min..max>, generation : <int or min..max>
@@ -81,7 +81,7 @@ block : { id : 12, name : "ICE", gravity : false, front : int[3, 1], back : int[
 block : { id : 13, name : "GLASS", gravity : false, front : int[3, 2], back : int[3, 2], left : int[3, 2], right : int[3, 2], top : int[3, 2], bottom : int[3, 2], transparent : true }
 
 # Tree blocks
-block : { id : 6, name : "OAK_SAPLING", gravity : false, front : int[3, 0], back : int[3, 0], left : int[3, 0], right : int[3, 0], top : int[3, 0], bottom : int[3, 0], model : tag[x], growth : { interval : 30.0, replacement : tag[OAK_TREE] } }
+block : { id : 6, name : "OAK_SAPLING", gravity : false, front : int[3, 0], back : int[3, 0], left : int[3, 0], right : int[3, 0], top : int[3, 0], bottom : int[3, 0], model : tag[x], growth : { interval : 30.0, replacement : "OAK_TREE" } }
 block : { id : 7, name : "OAK_LEAVES", gravity : false, front : int[1, 2], back : int[1, 2], left : int[1, 2], right : int[1, 2], top : int[1, 2], bottom : int[1, 2], model : tag[cube], group : tag[LEAVES], decay : { decay_distance : 1..2, decay_source : tag[OAK_LOG], decay_group : tag[LOGS] } }
 block : { id : 8, name : "OAK_LOG", gravity : false, front : int[2, 2], back : int[2, 2], left : int[2, 2], right : int[2, 2], top : int[0, 3], bottom : int[0, 3], group : tag[LOGS], can_rotate : tag[all] }
 

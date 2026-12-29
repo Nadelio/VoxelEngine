@@ -2,8 +2,10 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <filesystem>
 #include <limits>
 #include <optional>
+#include <random>
 #include <vector>
 
 // glm
@@ -13,7 +15,109 @@
 // voxel engine
 #include "Physics.hpp"
 #include "Camera.hpp"
+#include "StructureFile.hpp"
 namespace {
+struct GrowthStructureBlock {
+    glm::ivec3 position;
+    uint32_t id;
+    uint8_t rotation;
+    uint8_t layers;
+};
+
+bool LoadGrowthStructure(const std::string& directory, const std::string& name,
+                         const BlockRegistry& registry, glm::ivec3 origin,
+                         std::vector<GrowthStructureBlock>& blocks) {
+    namespace fs = std::filesystem;
+    const auto validStem = [](const std::string& stem) {
+        const fs::path path(stem);
+        return !stem.empty() && path == path.filename() && stem != "." && stem != "..";
+    };
+    if (directory.empty() || !validStem(name)) {
+        std::fprintf(stderr, "Invalid growth structure name or directory: '%s'.\n", name.c_str());
+        return false;
+    }
+
+    std::string stem = name;
+    std::optional<StructureFile::Def> matchedDef;
+    for (const auto& [defStem, def] : StructureFile::ScanDefs(directory)) {
+        if ((def.name.empty() ? defStem : def.name) != name) continue;
+        if (matchedDef) {
+            std::fprintf(stderr, "Duplicate growth structure name '%s'.\n", name.c_str());
+            return false;
+        }
+        stem = defStem;
+        matchedDef = def;
+    }
+    const fs::path defPath = fs::path(directory) / (stem + ".data");
+    std::error_code error;
+    const bool hasDef = fs::exists(defPath, error);
+    if (error) {
+        std::fprintf(stderr, "Cannot inspect growth structure '%s': %s.\n", name.c_str(), error.message().c_str());
+        return false;
+    }
+    if (hasDef || matchedDef) {
+        StructureFile::Def def;
+        if (matchedDef) def = *matchedDef;
+        else if (!StructureFile::LoadDef(defPath.string(), def)) {
+            std::fprintf(stderr, "Cannot load growth structure definition '%s'.\n", defPath.string().c_str());
+            return false;
+        }
+        if (!def.variants.empty()) {
+            std::vector<double> weights;
+            double total = 0.0;
+            for (const auto& variant : def.variants) {
+                if (!std::isfinite(variant.weight) || variant.weight < 0.0f) {
+                    std::fprintf(stderr, "Invalid weight in growth structure '%s'.\n", name.c_str());
+                    return false;
+                }
+                weights.push_back(variant.weight);
+                total += variant.weight;
+            }
+            if (total <= 0.0) {
+                std::fprintf(stderr, "No positive variant weights in growth structure '%s'.\n", name.c_str());
+                return false;
+            }
+            static thread_local std::mt19937 engine(std::random_device{}());
+            stem = def.variants[std::discrete_distribution<size_t>(weights.begin(), weights.end())(engine)].name;
+        }
+    }
+    if (!validStem(stem)) {
+        std::fprintf(stderr, "Invalid variant in growth structure '%s'.\n", name.c_str());
+        return false;
+    }
+
+    Grid structureGrid(&registry);
+    StructureFile::Header header;
+    const fs::path path = fs::path(directory) / (stem + ".struct");
+    if (!StructureFile::Load(path.string(), header, structureGrid)) {
+        std::fprintf(stderr, "Cannot load growth structure '%s'.\n", path.string().c_str());
+        return false;
+    }
+    bool valid = true;
+    structureGrid.VisitBlocks([&](const glm::ivec3& local, uint32_t id) {
+        glm::ivec3 position;
+        for (int axis = 0; axis < 3; ++axis) {
+            const int64_t value = static_cast<int64_t>(origin[axis]) + local[axis] - header.origin[axis];
+            if (value < (std::numeric_limits<int>::min)() || value > (std::numeric_limits<int>::max)()) {
+                valid = false;
+                return;
+            }
+            position[axis] = static_cast<int>(value);
+        }
+        if (!registry.Get(id)) {
+            valid = false;
+            return;
+        }
+        blocks.push_back({position, id, structureGrid.GetBlockRotation(local),
+                          structureGrid.GetBlockLayers(local)});
+    });
+    if (!valid || blocks.empty()) {
+        std::fprintf(stderr, "Growth structure '%s' is empty or contains invalid blocks or positions.\n", path.string().c_str());
+        return false;
+    }
+    return true;
+}
+
 bool BlockIntersectsAabb(const glm::ivec3& blockPos, const Physics::AABB& aabb, float height = 1.0f) {
     const glm::vec3 blockMin = glm::vec3(blockPos) - glm::vec3(0.5f);
     const glm::vec3 blockMax = blockMin + glm::vec3(1.0f, height, 1.0f);
@@ -496,50 +600,27 @@ void Physics::StepBlockUpdates(float deltaSeconds,
             grid_.CheckGrowthInterval(pos, blockSimulationTime_, block->growth.intervalSeconds,
                                       block->growth.intervalMaxSeconds)) {
             if (block->layers.enabled && block->growth.replacementName.empty() &&
+                block->growth.structureName.empty() &&
                 !block->growth.replacementID) {
                 const size_t countBeforeGrowth = grid_.UpdatingBlocks().size();
                 grid_.IncrementBlockLayers(pos, blockID);
                 if (grid_.UpdatingBlocks().size() < countBeforeGrowth) --blockUpdateCursor_;
-            } else if (block->growth.replacementName == "OAK_TREE") {
-                const BlockData* log = registry_.GetByName("OAK_LOG");
-                const BlockData* leaves = registry_.GetByName("OAK_LEAVES");
-                if (!log || !leaves ||
-                    pos.x < (std::numeric_limits<int>::min)() + 2 ||
-                    pos.x > (std::numeric_limits<int>::max)() - 2 ||
-                    pos.y > (std::numeric_limits<int>::max)() - 6 ||
-                    pos.z < (std::numeric_limits<int>::min)() + 2 ||
-                    pos.z > (std::numeric_limits<int>::max)() - 2) {
-                    std::fprintf(stderr, "Cannot grow OAK_TREE at (%d, %d, %d): missing tree blocks or invalid height.\n",
-                                 pos.x, pos.y, pos.z);
-                    continue;
-                }
-
-                std::vector<std::pair<glm::ivec3, uint32_t>> treeBlocks;
-                treeBlocks.reserve(40);
-                for (int y = 0; y < 4; ++y)
-                    treeBlocks.push_back({pos + glm::ivec3(0, y, 0), log->blockID});
-                const glm::ivec3 crown = pos + glm::ivec3(0, 4, 0);
-                for (int dx = -2; dx <= 2; ++dx)
-                for (int dz = -2; dz <= 2; ++dz)
-                for (int dy = -1; dy <= 1; ++dy) {
-                    if (std::abs(dx) + std::abs(dz) + std::abs(dy) > 4) continue;
-                    const glm::ivec3 leafPos = crown + glm::ivec3(dx, dy, dz);
-                    if (leafPos == pos || (leafPos.y <= pos.y + 3 && leafPos.x == pos.x && leafPos.z == pos.z))
-                        continue;
-                    treeBlocks.push_back({leafPos, leaves->blockID});
-                }
-                treeBlocks.push_back({crown + glm::ivec3(0, 2, 0), leaves->blockID});
-                const bool obstructed = std::any_of(treeBlocks.begin(), treeBlocks.end(),
+            } else if (!block->growth.structureName.empty()) {
+                std::vector<GrowthStructureBlock> structureBlocks;
+                if (!LoadGrowthStructure(structuresDir_, block->growth.structureName,
+                                         registry_, pos, structureBlocks)) continue;
+                const bool obstructed = std::any_of(structureBlocks.begin(), structureBlocks.end(),
                     [&](const auto& entry) {
-                        return entry.first != pos && grid_.HasBlockAt(entry.first);
+                        return entry.position != pos && grid_.HasBlockAt(entry.position);
                     });
                 if (obstructed) continue;
                 if (!grid_.RemoveBlock(pos)) continue;
                 --blockUpdateCursor_;
-                for (const auto& [treePos, treeID] : treeBlocks) {
-                    if (!grid_.AddBlock(treePos.x, treePos.y, treePos.z, treeID)) {
-                        std::fprintf(stderr, "Failed to place OAK_TREE block at (%d, %d, %d).\n",
-                                     treePos.x, treePos.y, treePos.z);
+                for (const auto& entry : structureBlocks) {
+                    if (!grid_.AddBlock(entry.position.x, entry.position.y, entry.position.z,
+                                        entry.id, entry.rotation, entry.layers)) {
+                        std::fprintf(stderr, "Failed to place growth structure block at (%d, %d, %d).\n",
+                                     entry.position.x, entry.position.y, entry.position.z);
                     }
                 }
             } else if (block->growth.replacementID) {

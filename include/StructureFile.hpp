@@ -31,6 +31,7 @@
 //
 // Companion .data file (text, one per structure):
 //   structure : {
+//     name          : <str>,          # optional ID for references (defaults to file stem)
 //     frequency     : <float>,        # probability per eligible column  (0.0..1.0)
 //     parent        : <tag|str>,      # name of a parent structure, or none for standalone
 //     group         : <tag|str>,      # structure group (controls where it may generate)
@@ -79,6 +80,7 @@ struct StructureFile {
 
     // Generation rules loaded from the companion .data file.
     struct Def {
+        std::string name;                 // optional identifier for references
         float       frequency    = 0.0f;  // spawns-per-column probability [0.0, 1.0]
         std::string parent;               // parent structure name (empty = standalone)
         std::string group;                // structure group tag

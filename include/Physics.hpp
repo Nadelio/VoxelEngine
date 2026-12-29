@@ -3,6 +3,7 @@
 #include <cstdint>
 #include <functional>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include <glm/glm.hpp>
@@ -71,7 +72,8 @@ public:
         uint8_t    layers;
     };
 
-    Physics(Grid& grid, const BlockRegistry& registry) : grid_(grid), registry_(registry) {}
+    Physics(Grid& grid, const BlockRegistry& registry, std::string structuresDir = {})
+        : grid_(grid), registry_(registry), structuresDir_(std::move(structuresDir)) {}
 
     void StepEntityEuler(Entity& entity,
                          float deltaSeconds,
@@ -117,6 +119,7 @@ private:
 
     Grid& grid_;
     const BlockRegistry& registry_;
+    std::string structuresDir_;
 
     float blockGravityAccumulator_ = 0.0f;
     double blockSimulationTime_ = 0.0;

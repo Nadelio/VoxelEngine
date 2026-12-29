@@ -698,6 +698,8 @@ inline bool LoadBlocks(const std::string& path, const AtlasTexture* atlas, Block
 				if(replacement->IsInt() && replacement->AsInt() >= 0 &&
 				   static_cast<uint64_t>(replacement->AsInt()) <= UINT32_MAX) {
 					blockDef.growth.replacementID = static_cast<uint32_t>(replacement->AsInt());
+				} else if(replacement->IsString() && !replacement->AsString().empty()) {
+					blockDef.growth.structureName = replacement->AsString();
 				} else if(!parseSingleName(*replacement, blockDef.growth.replacementName)) {
 					std::fprintf(stderr, "Invalid growth replacement for block %s.\n", name.c_str());
 					return false;
@@ -705,6 +707,7 @@ inline bool LoadBlocks(const std::string& path, const AtlasTexture* atlas, Block
 			}
 		}
 		if(blockDef.growth.enabled && blockDef.growth.replacementName.empty() &&
+		   blockDef.growth.structureName.empty() &&
 		   !blockDef.growth.replacementID && !blockDef.layers.enabled) {
 			std::fprintf(stderr, "Block %s enables growth without a replacement or layers rule.\n", name.c_str());
 			return false;
@@ -763,7 +766,7 @@ inline bool LoadBlocks(const std::string& path, const AtlasTexture* atlas, Block
 		}
 	}
 	if(!registry.ResolveReferences()) {
-		std::fprintf(stderr, "Invalid decay block or group reference in '%s'.\n", path.c_str());
+		std::fprintf(stderr, "Invalid decay or growth block or group reference in '%s'.\n", path.c_str());
 		return false;
 	}
 	return true;

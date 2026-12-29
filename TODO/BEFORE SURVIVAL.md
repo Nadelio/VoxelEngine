@@ -1,6 +1,21 @@
 # Todo List
 This is the list of things to complete before survival mode
 
+- Optimization issues
+	- Stuttering from rebuilding mesh with complex block states (like lots of different snow layers right next to one another)
+		- move to a worker thread instead, so it works in the background instead of freezing the game?
+		- or rebuild portions of the mesh over a couple of frames instead of all in one frame to reduce load on a single frame?	
+	- Improve hot-reloading and load-time for opening worlds
+		- Add a loading screen as well?
+
+- Added console logging for various large-load operations
+	- Include the time it takes to do these operations for easy targeting of potential performance issues
+	- Include amount of memory allocated before and after the operations for easy targeting of potential memory issues
+	- Rebuilding world mesh
+	- Drawing shadows
+	- Rebuilding skylight
+	- Block updates (block layers, falling blocks, growth timers, etc.)
+
 - New blocks
 	- Water
 		- Swimmming
@@ -13,8 +28,7 @@ This is the list of things to complete before survival mode
 	- Oak Stairs
 		- Custom block colliders (ramp collider for the stairs specifically)
 			- Turning off collision for the block (while retaining the hitbox so the player can interact with it)
-- Improve hot-reloading and load-time for opening worlds
-	- Add a loading screen as well?
+
 - Simple In-game Debug CLI
 	- open debug cli with `open_cli` keybind (default is `/`)
 	- `set <block/fluid ID> (x,y,z)`

@@ -92,6 +92,7 @@ struct BlockGrowthRule {
     float intervalSeconds = 30.0f;
     std::optional<float> intervalMaxSeconds;
     std::string replacementName;
+    std::string structureName;
     std::optional<uint32_t> replacementID;
     std::vector<std::string> biomes;
 };
@@ -254,11 +255,9 @@ public:
                 return false;
             }
             if (!block.growth.replacementName.empty()) {
-                if (block.growth.replacementName != "OAK_TREE") {
-                    const BlockData* replacement = GetByName(block.growth.replacementName);
-                    if (!replacement) return false;
-                    block.growth.replacementID = replacement->blockID;
-                }
+                const BlockData* replacement = GetByName(block.growth.replacementName);
+                if (!replacement) return false;
+                block.growth.replacementID = replacement->blockID;
             } else if (block.growth.replacementID && !Get(*block.growth.replacementID)) {
                 return false;
             }

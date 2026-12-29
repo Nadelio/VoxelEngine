@@ -311,7 +311,8 @@ int main(int argc, char** argv) {
 
 	// runtime variables
 	Camera camera;
-	Physics physics(grid, blockRegistry);
+	Physics physics(grid, blockRegistry,
+	                (std::filesystem::path(blocksDataPath).parent_path() / "structures").string());
 	physics.SetConstants(physicsConstants);
 
 	// init global context
