@@ -28,6 +28,7 @@
 #include "Keybinds.hpp"
 #include "Physics.hpp"
 #include "PhysicsConstants.hpp"
+#include "RegistryValidation.hpp"
 #include "Shader.hpp"
 #include "WorldFile.hpp"
 #include "AppContext.hpp"
@@ -262,7 +263,8 @@ int main(int argc, char** argv) {
 
 	// load biome registry
 	BiomeRegistry biomeRegistry;
-	if(!LoadBiomes(biomesDataPath, biomeRegistry)) {
+	const bool biomesLoaded = LoadBiomes(biomesDataPath, biomeRegistry);
+	if(!biomesLoaded) {
 		std::fprintf(stderr, "Warning: could not load '%s', using no biomes.\n", biomesDataPath.c_str());
 	}
 
@@ -277,9 +279,12 @@ int main(int argc, char** argv) {
 	// init fluid registry from fluids.data (optional – missing file is a warning)
 	const std::string fluidsDataPath = ResolveAssetPath("assets/data/fluids.data"sv);
 	FluidRegistry fluidRegistry;
-	if(!LoadFluids(fluidsDataPath, &blockAtlas, fluidRegistry, blockRegistry.AbsoluteIDCount())) {
+	const bool fluidsLoaded = LoadFluids(fluidsDataPath, &blockAtlas, fluidRegistry, blockRegistry.AbsoluteIDCount());
+	if(!fluidsLoaded) {
 		std::fprintf(stderr, "Warning: could not load '%s', no fluids registered.\n", fluidsDataPath.c_str());
 	}
+	WarnRegistryReferences(blockRegistry, biomesLoaded ? &biomeRegistry : nullptr,
+	                       fluidsLoaded ? &fluidRegistry : nullptr);
 
 	// get world dir
 	const std::string worldsDir = [&]() -> std::string {

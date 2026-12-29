@@ -493,7 +493,8 @@ void Physics::StepBlockUpdates(float deltaSeconds,
                        block->growth.biomes.end();
             }());
         if (block->growth.enabled && eligibleBiome &&
-            grid_.CheckGrowthInterval(pos, blockSimulationTime_, block->growth.intervalSeconds)) {
+            grid_.CheckGrowthInterval(pos, blockSimulationTime_, block->growth.intervalSeconds,
+                                      block->growth.intervalMaxSeconds)) {
             if (block->layers.enabled && block->growth.replacementName.empty() &&
                 !block->growth.replacementID) {
                 const size_t countBeforeGrowth = grid_.UpdatingBlocks().size();

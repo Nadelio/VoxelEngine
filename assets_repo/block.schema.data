@@ -1,0 +1,126 @@
+schema_tag: block
+schema_version: 1
+atlas_tile: type<[int: (2, 2)]>
+vector3: type<[float: (3, 3)] | [int: (3, 3)]>
+generation_mode: enum<tag> {
+    mix = mix,
+    blob = blob,
+    vein = vein
+}
+rules: {
+    block: {
+        id: int                         # required unique block ID
+        name: str                       # required nonempty registry name
+        gravity: bool                   # required
+
+        # Supply all six faces either here or in texture, not both.
+        # Each pair is an atlas column and row, starting at zero.
+        front: atlas_tile = none
+        back: atlas_tile = none
+        left: atlas_tile = none
+        right: atlas_tile = none
+        top: atlas_tile = none
+        bottom: atlas_tile = none
+        texture: {
+            front: atlas_tile
+            back: atlas_tile
+            left: atlas_tile
+            right: atlas_tile
+            top: atlas_tile
+            bottom: atlas_tile
+            custom_texture: str = none
+            material: {
+                emission_texture: str = none
+                metallic_texture: str = none
+                roughness_texture: str = none
+            } = none
+        } = none
+        # custom_texture and material are also accepted beside flat face fields.
+        # Paths must be nonempty and are relative to assets/textures.
+        custom_texture: str = none
+        material: {
+            emission_texture: str = none
+            metallic_texture: str = none
+            roughness_texture: str = none
+        } = none
+
+        # type: cube, x, cross, x_plane, hash, hash_plane, billboard,
+        # custom, custom_3d, or model. Tags may also be single-element arrays.
+        # A custom model requires a nonempty custom_model path, other types
+        # must not provide one. Nested model paths are relative to assets/models.
+        model: tag | [tag: (1, 1)] | {
+            model_type: tag | [tag: (1, 1)]
+            custom_model: str = none
+        } where (coalesce(first(value.model_type), first(value)) != "custom" && coalesce(first(value.model_type), first(value)) != "custom_3d" && coalesce(first(value.model_type), first(value)) != "model") || exists(coalesce(value.custom_model, custom_model)) = none
+        custom_model: str where exists(model) && !exists(model.model_type) && (first(model) == "custom" || first(model) == "custom_3d" || first(model) == "model") = none
+        friction: float | int = 1.0
+        transparent: bool = false
+        group: [tag] = none
+        can_rotate: [tag] = none       # x, y, z, or all, omit to disable rotation
+
+        # Terrain generation filters, a group's rules can take precedence.
+        # Omitting all filters does not by itself enable terrain generation.
+        temp: range<float> = -1.0..1.0      # default -1.0..1.0
+        elevation: range<int> = -256..255   # default -256..255
+        depth: range<int> = 0..255          # default 0..255
+        biome: [tag] = tag[all]             # defaults to tag[all]
+        gen_tag: generation_mode = mix
+
+        # Presence creates a light, numeric values and range bounds must be
+        # finite. Position is relative to the block center.
+        emits_light: {
+            position: vector3
+            color: vector3 = float[1.0, 1.0, 1.0]                              # default white, nonnegative
+            intensity: float | int | range<float> | range<int> where range_min(value) >= 0
+            range: float | int | range<float> | range<int> where range_min(value) >= 0.001
+            flicker_period: float | int where value > 0 = none
+        } = none
+
+        # Counts must be in 1..16. max must be 1 or even. default,
+        # placed, and generation must lie within min..max.
+        # Height is the current layer count divided by max.
+        layers: {
+            min: int where value >= 1 && value <= 16 = none            # runtime default 1
+            max: int where value >= 1 && value <= 16 && (value == 1 || value % 2 == 0) = none # runtime default 1
+            default: int where value >= 1 && value <= 16 = none        # runtime default 1
+            placed: int | range<int: (1, 16)> = none       # defaults to max
+            generation: int | range<int: (1, 16)> = none   # defaults to default
+            # Equivalent aliases, unprefixed names take precedence.
+            layers_min: int where value >= 1 && value <= 16 = none
+            layers_max: int where value >= 1 && value <= 16 && (value == 1 || value % 2 == 0) = none
+            layers_default: int where value >= 1 && value <= 16 = none
+            layers_placed: int | range<int: (1, 16)> = none
+            layers_generation: int | range<int: (1, 16)> = none
+        } where coalesce(value.min, value.layers_min, 1) <= coalesce(value.max, value.layers_max, 1) && coalesce(value.default, value.layers_default, 1) >= coalesce(value.min, value.layers_min, 1) && coalesce(value.default, value.layers_default, 1) <= coalesce(value.max, value.layers_max, 1) && (!exists(coalesce(value.placed, value.layers_placed)) || (range_min(coalesce(value.placed, value.layers_placed)) >= coalesce(value.min, value.layers_min, 1) && range_max(coalesce(value.placed, value.layers_placed)) <= coalesce(value.max, value.layers_max, 1))) && (!exists(coalesce(value.generation, value.layers_generation)) || (range_min(coalesce(value.generation, value.layers_generation)) >= coalesce(value.min, value.layers_min, 1) && range_max(coalesce(value.generation, value.layers_generation)) <= coalesce(value.max, value.layers_max, 1))) = none
+
+        # interval bounds must be positive, finite, and ordered. A range
+        # samples a fresh delay for each scheduled growth check.
+        # Without replacement, growth requires layers and adds one layer.
+        # OAK_TREE is a special replacement, other names/IDs are blocks.
+        growth: {
+            interval: float | int | range<float> | range<int> where range_min(value) > 0 = 30.0
+            replacement: tag | [tag: (1, 1)] | str | int = none
+            biome: [tag: (1, -1)] = none         # omitted means any biome
+        } = none
+
+        # Block transforms currently replace the block with a fluid.
+        temperature_transform: {
+            temp: range<float> = -1.0..-0.5
+            replacement: tag | str | int = none  # fluid name or ID
+            delay: float | int = 30.0            # seconds
+        } = none
+
+        # Direction and clear entries accept front, back, left, right, top,
+        # bottom, sides, and all. Without direction, absence of a source
+        # triggers decay, with direction, presence triggers it.
+        decay: {
+            decay_delay: int = 0                 # nonnegative matching checks to skip
+            decay_distance: range<int: (0, 2147483647)> = 1..2 # default 1..1 directional, else 1..2
+            decay_source: tag | [tag: (1, 1)] | str = none
+            decay_group: tag | [tag: (1, 1)] | str = none
+            decay_replacement: tag | [tag: (1, 1)] | str | int = none
+            decay_if_direction: [tag: (1, -1)] = none
+            decay_if_clear: [tag: (1, -1)] = none
+        } = none
+    } where ((!exists(value.texture) && exists(value.front) && exists(value.back) && exists(value.left) && exists(value.right) && exists(value.top) && exists(value.bottom)) || (exists(value.texture) && !exists(value.front) && !exists(value.back) && !exists(value.left) && !exists(value.right) && !exists(value.top) && !exists(value.bottom))) && (!exists(value.growth) || exists(value.growth.replacement) || exists(value.layers))
+}

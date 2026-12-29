@@ -10,24 +10,71 @@
 # keychords/keystrokes use the key type
 
 # schema files always have the `rules : {}` object and `schema_tag : ...`
-# to use a specific schema for a .data file, either add `$<schema_tag>` to the beginning of the file, or name the file following this format: `*.<schema_tag>.data`
+# To select a schema, put `$<schema_tag>` on the first non-comment line of a
+# data file, or name it `*.<schema_tag>.data`. The loader searches the data
+# file's directory and its ancestors for `<schema_tag>.schema.data`.
+# By default unspecified entries and object fields are left unvalidated.
+# strict: true rejects unknown entries and unknown or duplicate object fields,
+# repeated recognized top-level entries remain valid for registries.
+# `none` is an explicit null literal, including inside typed arrays. A default
+# of `none` makes a schema field optional without inserting a default value.
+# An explicit `none` is accepted for any field and is never replaced by a default.
+# A runtime consumer may still require a non-null value for its own operation.
+# A bounded range must have ordered endpoints within the inclusive bounds.
+# Either bound may be `none` for no bound.
+# Enums are declared at top level. Data may use an entry name or its underlying
+# value, entry names are resolved to the underlying value.
+#
+# Reusable named types are declared as `name: type<type-expression>`.
+# A field can add a one-line constraint before its optional default:
+#   count: int where value >= 1 && value <= 16 = 1
+# `value` is the current field, other names refer to siblings. Dotted paths
+# access object fields, e.g. value.min or layers.max. Operators are ==, !=,
+# <, <=, >, >=, %, !, && and ||, with parentheses for grouping.
+# exists(x) checks for a present non-none value, coalesce(a, b, ...) returns
+# the first present non-none value, and first(x) returns an array's first item
+# (or x itself for scalars). range_min(x) and range_max(x) return range bounds
+# or the scalar itself. A comparison involving a missing path is unknown and
+# does not by itself fail validation, use exists(...) when a value is required.
+# Explicit none skips the field's own constraint.
+#
+# Versioned schemas specify schema_version as a positive integer. Data files
+# can specify the same top-level field, unversioned data is version 1. An older
+# or newer version stops loading. Repeat migration entries to provide guidance:
+#   migration: { from: 1, to: 2, guidance: "Rename old_field to new_field" }
+# Guidance is printed on a version mismatch, files are never rewritten.
+# To use this example, increment schema_version and add a migration entry.
+#
+# For the engine's block, fluid and biome registries, cross-registry references
+# are checked after loading and unresolved references are logged as warnings.
+# Some existing block decay/growth references are checked earlier by the block
+# loader and remain load errors. These checks are engine-specific, not a
+# general-purpose schema reference type.
 #
 # The block example below shows the nested format. The engine also accepts its
 # legacy flat face fields and a model tag with a top-level custom_model path.
 
 schema_tag : example
+schema_version : 1
+strict : false
+atlas_tile : type<[int: (2, 2)]>
+generation_kind : enum<tag> {
+    mix = mix,
+    blob = blob,
+    vein = vein
+}
 rules : {
     block : {
-        id: int
+        id: int where value >= 0
         name: str
         gravity: bool = false
         texture: {
-            front: [int: (2, 2)]
-            back: [int: (2, 2)]
-            left: [int: (2, 2)]
-            right: [int: (2, 2)]
-            top: [int: (2, 2)]
-            bottom: [int: (2, 2)]
+            front: atlas_tile
+            back: atlas_tile
+            left: atlas_tile
+            right: atlas_tile
+            top: atlas_tile
+            bottom: atlas_tile
             custom_texture: str = ""
             material: {
                 emission_texture: str = ""
@@ -39,12 +86,12 @@ rules : {
             type: tag
             custom_model: str = ""
         }
-        temp: range<float> = -1.0..1.0
+        temp: range<float: (-1.0, 1.0)> = -1.0..1.0
         elevation: range<int> = 0..512
         depth: range<int> = 0..512
-        biome: [tag] = all
+        biome: [tag] = tag[all]
         group: [tag] = none
-        gen_tag: tag = mix
+        gen_tag: generation_kind = mix
     }
 
     first_person : {

@@ -40,9 +40,13 @@ namespace DataFormat {
 
         /// Returns a pointer to the first value with the given key, or nullptr.
         const Value* Get(const std::string& key) const;
+        /// Returns nullptr for a missing key or an explicit none value.
+        const Value* GetPresent(const std::string& key) const;
     };
 
     struct Value {
+        std::shared_ptr<const std::string> sourceFile;
+        int sourceLine = 0;
         using Variant = std::variant<
             std::monostate,   /// null / unset sentinel
             int64_t,          /// integer literal
@@ -58,7 +62,7 @@ namespace DataFormat {
         >;
         Variant data;
 
-        Value()                       : data(std::monostate{})                      {}
+        Value()                       : data(std::monostate{})                      {} // `none`
         explicit Value(int64_t v)     : data(std::in_place_type<int64_t>,    v)     {}
         explicit Value(double  v)     : data(std::in_place_type<double>,     v)     {}
         explicit Value(bool    v)     : data(std::in_place_type<bool>,       v)     {}
@@ -103,7 +107,8 @@ namespace DataFormat {
         bool         Has(const std::string& key) const { return Get(key) != nullptr; }
     };
 
-    /// Parse a .data file from disk into a Document.
+    /// Parse a .data file from disk into a Document. Files selecting a schema
+    /// with $tag or a .tag.data suffix are validated against tag.schema.data.
     /// Returns nullopt on failure; if errorMsg is non-null it receives a description.
     std::optional<Document> ParseFile  (const std::string& path,
                                         std::string*       errorMsg = nullptr);

@@ -3,6 +3,7 @@
 #include <functional>
 #include <deque>
 #include <memory>
+#include <optional>
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
@@ -164,7 +165,8 @@ public:
     uint64_t UpdatingBlocksGeneration() const { return updatingBlocksGeneration_; }
     void RebuildUpdatingBlocks();
     bool CheckDecayDelay(glm::ivec3 pos, uint32_t delay, bool matches);
-    bool CheckGrowthInterval(glm::ivec3 pos, double simulationTime, float intervalSeconds);
+    bool CheckGrowthInterval(glm::ivec3 pos, double simulationTime, float intervalSeconds,
+                             std::optional<float> intervalMaxSeconds = std::nullopt);
     // Includes uninitialized timers so the first eligible check can start the interval.
     bool GrowthCheckDue(glm::ivec3 pos, double simulationTime) const;
 

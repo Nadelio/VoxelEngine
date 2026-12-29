@@ -258,7 +258,8 @@ bool StructureFile::LoadDef(const std::string& path, Def& defOut) {
             }
 
             if (const auto* pv = obj.Get("parent")) {
-                if      (pv->IsString()) d.parent = pv->AsString();
+                if      (pv->IsNull())   d.parent.clear();
+                else if (pv->IsString()) d.parent = pv->AsString();
                 else if (pv->IsTag())    d.parent = pv->AsTag().name;
                 else return false;
                 if (d.parent == "none") d.parent.clear();

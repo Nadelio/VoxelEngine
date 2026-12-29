@@ -129,6 +129,7 @@ add_executable(VoxelEngine
     src/Chunk.cpp
     src/CubeMesh.cpp
     src/DataFormat.cpp
+    src/DataSchema.cpp
     src/DebugCLI.cpp
     src/DebugOverlay.cpp
     src/FileDialog.cpp
@@ -216,6 +217,19 @@ target_include_directories(VoxelEngine PRIVATE
 target_link_libraries(VoxelEngine PRIVATE ${SDL3_LINK_TARGET} OpenGL::GL)
 target_link_libraries(VoxelEngine PRIVATE imgui)
 
+option(VOXEL_BUILD_DATA_TESTS "Build data format and schema tests" OFF)
+if(VOXEL_BUILD_DATA_TESTS)
+    enable_testing()
+    add_executable(DataFormatSchemaTests
+        tests/DataFormatSchemaTests.cpp
+        src/DataFormat.cpp
+        src/DataSchema.cpp
+    )
+    target_include_directories(DataFormatSchemaTests PRIVATE include)
+    add_test(NAME data_schema COMMAND DataFormatSchemaTests)
+    set_tests_properties(data_schema PROPERTIES WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}")
+endif()
+
 option(VOXEL_BUILD_FLUID_TESTS "Build focused fluid simulation and rendering tests" OFF)
 if(VOXEL_BUILD_FLUID_TESTS)
     enable_testing()
@@ -226,6 +240,7 @@ if(VOXEL_BUILD_FLUID_TESTS)
         src/Shader.cpp
         src/TransparentRenderQueue.cpp
         src/DataFormat.cpp
+        src/DataSchema.cpp
         src/Lighting.cpp
         src/LightingRenderer.cpp
     )
@@ -248,6 +263,7 @@ if(VOXEL_BUILD_BLOCK_TESTS)
         src/Chunk.cpp
         src/CubeMesh.cpp
         src/DataFormat.cpp
+        src/DataSchema.cpp
         src/FluidGrid.cpp
         src/Grid.cpp
         src/HandModel.cpp
@@ -280,6 +296,7 @@ if(VOXEL_BUILD_TRANSLUCENCY_TESTS)
         src/Chunk.cpp
         src/CubeMesh.cpp
         src/DataFormat.cpp
+        src/DataSchema.cpp
         src/FluidGrid.cpp
         src/Grid.cpp
         src/Lighting.cpp
@@ -333,6 +350,7 @@ if(VOXEL_BUILD_RENDERER_TESTS)
         src/Chunk.cpp
         src/CubeMesh.cpp
         src/DataFormat.cpp
+        src/DataSchema.cpp
         src/Grid.cpp
         src/Lighting.cpp
         src/LightingRenderer.cpp
@@ -373,6 +391,7 @@ if(VOXEL_BUILD_RENDERER_TESTS)
         src/BlockModelLoader.cpp
         src/CapeModel.cpp
         src/DataFormat.cpp
+        src/DataSchema.cpp
         src/JSON.cpp
         src/Lighting.cpp
         src/LightingRenderer.cpp
@@ -391,6 +410,7 @@ if(VOXEL_BUILD_RENDERER_TESTS)
         src/BlockModelLoader.cpp
         src/CubeMesh.cpp
         src/DataFormat.cpp
+        src/DataSchema.cpp
         src/HandModel.cpp
         src/Lighting.cpp
         src/LightingRenderer.cpp

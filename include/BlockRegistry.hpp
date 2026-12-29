@@ -90,6 +90,7 @@ struct BlockDecayRule {
 struct BlockGrowthRule {
     bool enabled = false;
     float intervalSeconds = 30.0f;
+    std::optional<float> intervalMaxSeconds;
     std::string replacementName;
     std::optional<uint32_t> replacementID;
     std::vector<std::string> biomes;
@@ -229,6 +230,7 @@ public:
     }
 
     const std::unordered_map<uint32_t, BlockData>& Blocks() const { return blocks_; }
+    const std::unordered_map<std::string, BlockGroupData>& Groups() const { return groups_; }
     uint32_t AbsoluteIDCount() const {
         uint32_t count = 0;
         for (const auto& [blockID, block] : blocks_) {

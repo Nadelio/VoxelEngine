@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <cmath>
 #include <functional>
+#include <random>
 #include "MeshConstants.hpp"
 
 #include <SDL3/SDL.h>
@@ -263,13 +264,23 @@ bool Grid::CheckDecayDelay(glm::ivec3 pos, uint32_t delay, bool matches) {
     return false;
 }
 
-bool Grid::CheckGrowthInterval(glm::ivec3 pos, double simulationTime, float intervalSeconds) {
+bool Grid::CheckGrowthInterval(glm::ivec3 pos, double simulationTime, float intervalSeconds,
+                               std::optional<float> intervalMaxSeconds) {
     if (!std::isfinite(simulationTime) || !std::isfinite(intervalSeconds) ||
-        intervalSeconds <= 0.0f || !std::isfinite(simulationTime + intervalSeconds)) return false;
-    auto [it, inserted] = growthDueTimes_.try_emplace(pos, simulationTime + intervalSeconds);
-    if (inserted || simulationTime < it->second) return false;
-    it->second = simulationTime + intervalSeconds;
-    return true;
+        intervalSeconds <= 0.0f ||
+        (intervalMaxSeconds && (!std::isfinite(*intervalMaxSeconds) ||
+                                *intervalMaxSeconds < intervalSeconds)) ||
+        !std::isfinite(simulationTime + intervalMaxSeconds.value_or(intervalSeconds))) return false;
+    auto it = growthDueTimes_.find(pos);
+    if (it != growthDueTimes_.end() && simulationTime < it->second) return false;
+    float delay = intervalSeconds;
+    if (intervalMaxSeconds && *intervalMaxSeconds > intervalSeconds) {
+        static thread_local std::mt19937 engine(std::random_device{}());
+        delay = std::uniform_real_distribution<float>(intervalSeconds, *intervalMaxSeconds)(engine);
+    }
+    const bool due = it != growthDueTimes_.end();
+    growthDueTimes_[pos] = simulationTime + delay;
+    return due;
 }
 
 bool Grid::GrowthCheckDue(glm::ivec3 pos, double simulationTime) const {

@@ -24,6 +24,7 @@
 #include "HandModel.hpp"
 #include "Keybinds.hpp"
 #include "Physics.hpp"
+#include "RegistryValidation.hpp"
 #include "Shader.hpp"
 #include "StructureFile.hpp"
 #include "TerrainGen.hpp"
@@ -442,6 +443,7 @@ void WorldSession::ProcessEvent(const SDL_Event& event, AppContext& ctx) {
 			                      reloadedBlocks.AbsoluteIDCount())) {
 				std::fprintf(stderr, "Warning: hot-reload failed for '%s'\n", ctx.fluidsDataPath.c_str());
 			} else {
+				WarnRegistryReferences(reloadedBlocks, ctx.biomeRegistry, &reloadedFluids);
 				bool validFluids = true;
 				ctx.fluidGrid->VisitFluids([&](glm::ivec3, uint32_t id, uint8_t, bool) {
 					if(!reloadedFluids.Get(id)) validFluids = false;

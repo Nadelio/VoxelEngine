@@ -18,11 +18,19 @@
 #include "Grid.hpp"
 #include "Hotbar.hpp"
 #include "Keybinds.hpp"
+#include "RegistryValidation.hpp"
 #include "TerrainGen.hpp"
 #include "StructureFile.hpp"
 #include "WorldFile.hpp"
 
 namespace {
+	void WarnReloadedRegistryReferences(const AppContext& ctx) {
+		const FluidRegistry* fluids = ctx.fluidRegistry &&
+			ctx.fluidRegistry->IDOffset() == ctx.blockRegistry->AbsoluteIDCount()
+			? ctx.fluidRegistry : nullptr;
+		WarnRegistryReferences(*ctx.blockRegistry, ctx.biomeRegistry, fluids);
+	}
+
 	enum BLOCKS { GRASS = 0, DIRT, STONE, ANDESITE, SAND, SNOW, ICE = 12, OAK_SAPLING = 6, OAK_LEAVES = 7, OAK_LOGS = 8, GLASS = 13 };
 
 	PFNGLGENFRAMEBUFFERSPROC mglGenFramebuffers = nullptr;
@@ -535,6 +543,7 @@ bool MenuSession::Frame(int winW, int winH, AppContext& ctx, WorldSession& world
 				if (!LoadBlocks(blocksPath, ctx.blockAtlas, *ctx.blockRegistry))
 					std::fprintf(stderr, "Warning: data pack missing blocks.data at '%s'\n",
 					             blocksPath.c_str());
+				else WarnReloadedRegistryReferences(ctx);
 				if (!LoadPhysicsConstants(physicsPath, *ctx.physicsConstants))
 					std::fprintf(stderr, "Warning: data pack missing physics_constants.data at '%s'\n",
 					             physicsPath.c_str());
@@ -655,6 +664,7 @@ bool MenuSession::Frame(int winW, int winH, AppContext& ctx, WorldSession& world
 							ctx.blockRegistry->Clear();
 							if (!LoadBlocks(blocksPath, ctx.blockAtlas, *ctx.blockRegistry))
 								std::fprintf(stderr, "Warning: data pack missing blocks.data at '%s'\n", blocksPath.c_str());
+							else WarnReloadedRegistryReferences(ctx);
 							if (LoadPhysicsConstants(physicsPath, *ctx.physicsConstants))
 								ctx.physics->SetConstants(*ctx.physicsConstants);
 						}
@@ -710,6 +720,7 @@ bool MenuSession::Frame(int winW, int winH, AppContext& ctx, WorldSession& world
 					ctx.blockRegistry->Clear();
 					if (!LoadBlocks(blocksPath, ctx.blockAtlas, *ctx.blockRegistry))
 						std::fprintf(stderr, "Warning: data pack missing blocks.data at '%s'\n", blocksPath.c_str());
+					else WarnReloadedRegistryReferences(ctx);
 					if (LoadPhysicsConstants(physicsPath, *ctx.physicsConstants))
 						ctx.physics->SetConstants(*ctx.physicsConstants);
 				}
@@ -753,6 +764,7 @@ bool MenuSession::Frame(int winW, int winH, AppContext& ctx, WorldSession& world
 						ctx.blockRegistry->Clear();
 						if (!LoadBlocks(blocksPath, ctx.blockAtlas, *ctx.blockRegistry))
 							std::fprintf(stderr, "Warning: data pack missing blocks.data at '%s'\n", blocksPath.c_str());
+						else WarnReloadedRegistryReferences(ctx);
 						if (LoadPhysicsConstants(physicsPath, *ctx.physicsConstants))
 							ctx.physics->SetConstants(*ctx.physicsConstants);
 					}

@@ -30,8 +30,9 @@
 #   #                intensity: 0.9..1.1, range: 7.0..8.0, flicker_period: 1.5 },
 #   # Position is relative to the block center in model units; color defaults to white.
 #   # Ranges may be fixed numbers. Without flicker_period their midpoints stay constant.
-#   growth : { interval : <seconds>, replacement : <block tag, name, or ID>, biome : tag[...] },
+#   growth : { interval : <seconds or min..max>, replacement : <block tag, name, or ID>, biome : tag[...] },
 #     # presence enables growth, OAK_TREE creates a trunk/canopy, other replacements swap this block
+#     # interval ranges choose a new random delay for each growth check, bounds must be positive
 #   layers : {
 #     min : <int>, max : <int>, default : <int>,
 #     placed : <int or min..max>, generation : <int or min..max>
@@ -73,7 +74,7 @@ block : { id : 4, name : "SAND",  gravity : true,  front : int[1, 1], back : int
 block : { id : 10, name : "GRAVEL", gravity : true, front : int[2, 3], back : int[2, 3], left : int[2, 3], right : int[2, 3], top : int[2, 3], bottom : int[2, 3], temp : -1.0..1.0, elevation : 50..512, depth : 3..500, biome : tag[all], group : tag[STONE], gen_tag : blob }
 
 # Tundra blocks
-block : { id : 5, name : "SNOW", gravity : false, front : int[0, 2], back : int[0, 2], left : int[0, 2], right : int[0, 2], top : int[0, 2], bottom : int[0, 2], temp : -1.0..-0.5, elevation : -64..256, depth : 0..1, biome : tag[tundra], layers : { min : 1, max : 16, default : 2, placed : 16, generation : 2 }, growth : { interval : 30.0, biome : tag[tundra] } }
+block : { id : 5, name : "SNOW", gravity : false, front : int[0, 2], back : int[0, 2], left : int[0, 2], right : int[0, 2], top : int[0, 2], bottom : int[0, 2], temp : -1.0..-0.5, elevation : -64..256, depth : 0..1, biome : tag[tundra], layers : { min : 1, max : 16, default : 2, placed : 1, generation : 1..4 }, growth : { interval : 10.0..30.0, biome : tag[tundra] } }
 block : { id : 12, name : "ICE", gravity : false, front : int[3, 1], back : int[3, 1], left : int[3, 1], right : int[3, 1], top : int[3, 1], bottom : int[3, 1], friction : 0.15, temp : -1.0..-0.5, elevation : -64..256, depth : 1..1, biome : tag[tundra], temperature_transform : { temp : -0.5..1.0, replacement : "WATER", delay : 30.0 } }
 
 # Glass block

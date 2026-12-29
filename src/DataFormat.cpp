@@ -1,4 +1,5 @@
 #include "DataFormat.hpp"
+#include "DataSchema.hpp"
 
 #include <cassert>
 #include <algorithm>
@@ -18,6 +19,11 @@ namespace DataFormat {
             if (k == key) return v.get();
         }
         return nullptr;
+    }
+
+    const Value* Object::GetPresent(const std::string& key) const {
+        const Value* value = Get(key);
+        return value && !value->IsNull() ? value : nullptr;
     }
 
     const Value* Document::Get(const std::string& key) const {
@@ -238,10 +244,10 @@ namespace DataFormat {
                 return true;
             }
 
-            bool parseNumericToken(double& outVal, bool& outIsFloat) {
+            bool parseNumericToken(int64_t& outInt, double& outFloat, bool& outIsFloat) {
                 if (current.kind == TK::Integer) {
                     outIsFloat = false;
-                    try { outVal = static_cast<double>(std::stoll(current.text)); }
+                    try { outInt = std::stoll(current.text); }
                     catch (...) {
                         error = "line " + std::to_string(current.line) +
                                 ": integer out of range '" + current.text + "'";
@@ -252,7 +258,7 @@ namespace DataFormat {
                 }
                 if (current.kind == TK::Float) {
                     outIsFloat = true;
-                    try { outVal = std::stod(current.text); }
+                    try { outFloat = std::stod(current.text); }
                     catch (...) {
                         error = "line " + std::to_string(current.line) +
                                 ": float out of range '" + current.text + "'";
@@ -267,6 +273,13 @@ namespace DataFormat {
             }
 
             Value parseValue() {
+                const int line = current.line;
+                Value value = parseValueImpl();
+                value.sourceLine = line;
+                return value;
+            }
+
+            Value parseValueImpl() {
                 if (failed()) return Value{};
 
                 if (current.kind == TK::Keybind) {
@@ -274,25 +287,27 @@ namespace DataFormat {
                 }
 
                 if (current.kind == TK::Integer || current.kind == TK::Float) {
-                    double loVal = 0.0;
+                    int64_t loInt = 0;
+                    double loFloat = 0.0;
                     bool   loFlt = false;
-                    if (!parseNumericToken(loVal, loFlt)) return Value{};
+                    if (!parseNumericToken(loInt, loFloat, loFlt)) return Value{};
 
                     if (current.kind == TK::DotDot) {
                         advance();  // consume '..'
-                        double hiVal = 0.0;
+                        int64_t hiInt = 0;
+                        double hiFloat = 0.0;
                         bool   hiFlt = false;
-                        if (!parseNumericToken(hiVal, hiFlt)) return Value{};
+                        if (!parseNumericToken(hiInt, hiFloat, hiFlt)) return Value{};
 
                         if (loFlt || hiFlt)
-                            return Value(FloatRange{loVal, hiVal});
+                            return Value(FloatRange{loFlt ? loFloat : static_cast<double>(loInt),
+                                                    hiFlt ? hiFloat : static_cast<double>(hiInt)});
                         else
-                            return Value(IntRange{static_cast<int64_t>(loVal),
-                                                static_cast<int64_t>(hiVal)});
+                            return Value(IntRange{loInt, hiInt});
                     }
 
-                    if (loFlt) return Value(loVal);
-                    return Value(static_cast<int64_t>(loVal));
+                    if (loFlt) return Value(loFloat);
+                    return Value(loInt);
                 }
 
                 if (current.kind == TK::String) {
@@ -307,6 +322,7 @@ namespace DataFormat {
 
                     if (name == "true")  return Value(true);
                     if (name == "false") return Value(false);
+                    if (name == "none") return Value{};
 
                     if (current.kind == TK::LBracket) {
                         TypedArray::ElemType elemType;
@@ -449,6 +465,100 @@ namespace DataFormat {
         return doc;
     }
 
+    namespace {
+        void SetSource(Value& value, const std::shared_ptr<const std::string>& file) {
+            value.sourceFile = file;
+            if (value.IsObject()) {
+                for (auto& entry : std::get<Object>(value.data).entries)
+                    if (entry.second) SetSource(*entry.second, file);
+            } else if (value.IsArray()) {
+                for (auto& entry : std::get<TypedArray>(value.data).elements)
+                    if (entry) SetSource(*entry, file);
+            }
+        }
+
+        bool SchemaTagForFile(const std::filesystem::path& path, std::string& source,
+                              std::string& tag, std::string& error) {
+            size_t pos = 0;
+            while (pos < source.size()) {
+                const size_t lineEnd = source.find('\n', pos);
+                const size_t end = lineEnd == std::string::npos ? source.size() : lineEnd;
+                const size_t first = source.find_first_not_of(" \t\r", pos);
+                if (first == std::string::npos || first >= end || source[first] == '#') {
+                    pos = lineEnd == std::string::npos ? source.size() : lineEnd + 1;
+                    continue;
+                }
+                if (source[first] == '$') {
+                    size_t last = first + 1;
+                    if (last == end || !(std::isalpha(static_cast<unsigned char>(source[last])) ||
+                                         source[last] == '_')) {
+                        error = "invalid schema directive";
+                        return false;
+                    }
+                    while (last < end && (std::isalnum(static_cast<unsigned char>(source[last])) ||
+                                          source[last] == '_')) ++last;
+                    tag = source.substr(first + 1, last - first - 1);
+                    const size_t trailing = source.find_first_not_of(" \t\r", last);
+                    if (trailing != std::string::npos && trailing < end && source[trailing] != '#') {
+                        error = "unexpected text after schema directive";
+                        return false;
+                    }
+                    source.replace(pos, end - pos, end - pos, ' ');
+                }
+                break;
+            }
+            if (tag.empty()) {
+                const std::string stem = path.stem().string();
+                const size_t dot = stem.rfind('.');
+                if (dot != std::string::npos && dot + 1 < stem.size()) {
+                    tag = stem.substr(dot + 1);
+                    if (!(std::isalpha(static_cast<unsigned char>(tag[0])) || tag[0] == '_') ||
+                        !std::all_of(tag.begin() + 1, tag.end(), [](unsigned char c) {
+                            return std::isalnum(c) || c == '_';
+                        })) {
+                        error = "invalid schema tag in filename";
+                        return false;
+                    }
+                }
+            }
+            return true;
+        }
+
+        bool ApplyFileSchema(const std::filesystem::path& path, const std::string& tag,
+                             Document& document, std::string& error) {
+            if (tag.empty()) return true;
+            std::filesystem::path dir = std::filesystem::absolute(path).parent_path();
+            for (;;) {
+                const auto schemaPath = dir / (tag + ".schema.data");
+                std::error_code ec;
+                const bool exists = std::filesystem::exists(schemaPath, ec);
+                if (ec) {
+                    error = "cannot inspect schema '" + schemaPath.string() + "': " + ec.message();
+                    return false;
+                }
+                if (exists) {
+                    std::ifstream file(schemaPath);
+                    if (!file) {
+                        error = "cannot open schema '" + schemaPath.string() + "'";
+                        return false;
+                    }
+                    std::ostringstream content;
+                    content << file.rdbuf();
+                    if (!ApplySchema(content.str(), tag, document, error)) {
+                        error = "schema '" + schemaPath.string() + "': " + error;
+                        return false;
+                    }
+                    return true;
+                }
+                const auto parent = dir.parent_path();
+                if (parent == dir || parent.empty()) break;
+                dir = parent;
+            }
+            error = "cannot find schema '" + tag + ".schema.data' for '" + path.string() + "'";
+            return false;
+        }
+    }
+
     std::optional<Document> ParseFile(const std::string& path, std::string* errorMsg) {
         std::ifstream f(path);
         if (!f.is_open()) {
@@ -457,7 +567,23 @@ namespace DataFormat {
         }
         std::ostringstream ss;
         ss << f.rdbuf();
-        return ParseString(ss.str(), errorMsg);
+        std::string source = ss.str(), tag, error;
+        if (!SchemaTagForFile(path, source, tag, error)) {
+            if (errorMsg) *errorMsg = error;
+            return std::nullopt;
+        }
+        auto document = ParseString(source, &error);
+        if (!document) {
+            if (errorMsg) *errorMsg = path + ": " + error;
+            return std::nullopt;
+        }
+        const auto file = std::make_shared<const std::string>(path);
+        for (auto& entry : document->entries) SetSource(entry.second, file);
+        if (!ApplyFileSchema(path, tag, *document, error)) {
+            if (errorMsg) *errorMsg = error;
+            return std::nullopt;
+        }
+        return document;
     }
 
     namespace {
@@ -512,8 +638,11 @@ namespace DataFormat {
                     if (match == result.entries.end()) {
                         result.entries.push_back({key, value});
                     } else {
-                        match->second = std::make_shared<Value>(
+                        auto merged = std::make_shared<Value>(
                             MergeObject(match->second->AsObject(), value->AsObject(), false));
+                        merged->sourceFile = value->sourceFile;
+                        merged->sourceLine = value->sourceLine;
+                        match->second = std::move(merged);
                         result.entries.erase(std::remove_if(std::next(match), result.entries.end(),
                             [&](const Entry& entry) {
                                 if (entry.first != key || !entry.second || !entry.second->IsObject())
@@ -532,8 +661,11 @@ namespace DataFormat {
                     result.entries.push_back({key, value});
                 } else if (replaced.insert(key).second) {
                     if (it->second && value && it->second->IsObject() && value->IsObject()) {
-                        it->second = std::make_shared<Value>(
+                        auto merged = std::make_shared<Value>(
                             MergeObject(it->second->AsObject(), value->AsObject(), false));
+                        merged->sourceFile = value->sourceFile;
+                        merged->sourceLine = value->sourceLine;
+                        it->second = std::move(merged);
                     } else {
                         it->second = value;
                     }
@@ -738,7 +870,10 @@ namespace DataFormat {
                             }
                         }
                     }
-                    document->entries.emplace_back(key, Value(std::move(incoming)));
+                    Value added(std::move(incoming));
+                    added.sourceFile = value.sourceFile;
+                    added.sourceLine = value.sourceLine;
+                    document->entries.emplace_back(key, std::move(added));
                     continue;
                 }
                 Object current = match->second.AsObject();
@@ -760,8 +895,24 @@ namespace DataFormat {
                     NormalizeFaces(current, "texture_map", false);
                     NormalizeFaces(incoming, "texture_map", false);
                 }
-                match->second = Value(MergeObject(current, incoming, key == "fluid"));
+                Value merged(MergeObject(current, incoming, key == "fluid"));
+                merged.sourceFile = value.sourceFile;
+                merged.sourceLine = value.sourceLine;
+                match->second = std::move(merged);
             }
+        }
+        std::ifstream baseFile(path);
+        if (!baseFile) {
+            if (errorMsg) *errorMsg = "cannot reopen registry file: " + path;
+            return std::nullopt;
+        }
+        std::ostringstream baseContent;
+        baseContent << baseFile.rdbuf();
+        std::string source = baseContent.str(), tag, error;
+        if (!SchemaTagForFile(path, source, tag, error) ||
+            !ApplyFileSchema(path, tag, *document, error)) {
+            if (errorMsg) *errorMsg = error;
+            return std::nullopt;
         }
         return document;
     }
